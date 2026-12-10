@@ -22,6 +22,11 @@ defined( 'ABSPATH' ) || exit;
  *   - Path C: a chars/4 heuristic estimate, flagged estimated = true, used when
  *             no real tokens arrive for a pending intent.
  *
+ * Embeddings (WP 7.2+) have their own primary path, the core
+ * 'wp_ai_client_after_generate_embedding' event. Paths A and B only finalise
+ * prompt intents; an embedding intent is finalised by its event or, failing
+ * that, by the Path C sweep.
+ *
  * Every SDK / AI-plugin touch point is guarded so the file passes `php -l` and
  * runs harmlessly when the SDK is absent.
  */
@@ -38,6 +43,15 @@ class Result_Capturer {
 	 * transporter decorator.
 	 */
 	const CORE_RESULT_ACTION = 'wp_ai_client_after_generate_result';
+
+	/**
+	 * Core WP 7.2 AI Client action fired after embeddings are generated.
+	 *
+	 * Carries an AfterGenerateEmbeddingEvent whose getResult() is an
+	 * EmbeddingResult DTO with the same getTokenUsage() / getProviderMetadata() /
+	 * getModelMetadata() getters as GenerativeAiResult. Never fires before 7.2.
+	 */
+	const CORE_EMBEDDING_ACTION = 'wp_ai_client_after_generate_embedding';
 
 	/**
 	 * AI-plugin logging filter (Path A). Optional / experimental.
@@ -74,6 +88,9 @@ class Result_Capturer {
 		// Primary path: core's after-generate-result action carries the real
 		// GenerativeAiResult DTO with accurate token usage. Most reliable source.
 		add_action( self::CORE_RESULT_ACTION, [ $this, 'capture_from_core_event' ], 10, 1 );
+
+		// Embeddings (WP 7.2+): same DTO getters, matched only to embedding intents.
+		add_action( self::CORE_EMBEDDING_ACTION, [ $this, 'capture_from_embedding_event' ], 10, 1 );
 
 		// Path A: only meaningful when the AI logging plugin is present, but the
 		// filter is cheap to hook regardless — it simply never fires otherwise.
@@ -119,7 +136,7 @@ class Result_Capturer {
 			}
 
 			$meta  = $this->extract_meta_from_result( $result );
-			$match = $this->gatekeeper->match_pending( null );
+			$match = $this->gatekeeper->match_pending( null, Gatekeeper::OPERATION_PROMPT );
 
 			if ( null !== $match ) {
 				$this->finalize( $match, $usage, $meta, false );
@@ -127,6 +144,89 @@ class Result_Capturer {
 		} catch ( \Throwable $e ) {
 			unset( $e );
 		}
+	}
+
+	/**
+	 * Capture usage from core's after-generate-embedding event (WP 7.2+).
+	 *
+	 * The event (AfterGenerateEmbeddingEvent) exposes getResult(), an
+	 * EmbeddingResult whose getTokenUsage() is the same TokenUsage DTO prompts
+	 * use; providers report the embedded input as prompt tokens. The result is
+	 * matched only to an embedding intent.
+	 *
+	 * Unlike a prompt, an embedding result is recorded even when the provider
+	 * reports no tokens: the call happened and counts as a request. In that case
+	 * the input tokens are the chars/4 estimate of the event's text inputs and
+	 * the row is flagged estimated (the same rule as the shutdown sweep).
+	 *
+	 * @param object $event The AfterGenerateEmbeddingEvent.
+	 * @return void
+	 */
+	public function capture_from_embedding_event( $event ) {
+		try {
+			if ( ! is_object( $event ) || ! method_exists( $event, 'getResult' ) ) {
+				return;
+			}
+
+			$result = $event->getResult();
+
+			if ( ! is_object( $result ) ) {
+				return;
+			}
+
+			$match = $this->gatekeeper->match_pending( null, Gatekeeper::OPERATION_EMBEDDING );
+
+			if ( null === $match ) {
+				return;
+			}
+
+			$meta      = $this->extract_meta_from_result( $result );
+			$usage     = $this->extract_usage_from_result( $result );
+			$estimated = false;
+
+			if ( null === $usage ) {
+				$estimated = true;
+				$usage     = $this->estimate_usage( [ 'prompt_chars' => $this->embedding_input_chars( $event ) ] );
+			}
+
+			$this->finalize( $match, $usage, $meta, $estimated );
+		} catch ( \Throwable $e ) {
+			unset( $e );
+		}
+	}
+
+	/**
+	 * Count the characters of an embedding event's text inputs.
+	 *
+	 * The inputs are MessagePart DTOs; only their text is counted (file inputs
+	 * have no meaningful character count and contribute 0).
+	 *
+	 * @param object $event The AfterGenerateEmbeddingEvent.
+	 * @return int Character count.
+	 */
+	private function embedding_input_chars( $event ) {
+		if ( ! method_exists( $event, 'getInputs' ) ) {
+			return 0;
+		}
+
+		$inputs = $event->getInputs();
+		$chars  = 0;
+
+		if ( ! is_array( $inputs ) ) {
+			return 0;
+		}
+
+		foreach ( $inputs as $input ) {
+			if ( is_object( $input ) && method_exists( $input, 'getText' ) ) {
+				$text = $input->getText();
+
+				if ( is_string( $text ) ) {
+					$chars += strlen( $text );
+				}
+			}
+		}
+
+		return $chars;
 	}
 
 	/**
@@ -210,7 +310,7 @@ class Result_Capturer {
 
 			if ( null !== $usage ) {
 				$meta  = $this->extract_meta_from_log( $decoded, $log_data );
-				$match = $this->gatekeeper->match_pending( $meta['slug'] );
+				$match = $this->gatekeeper->match_pending( $meta['slug'], Gatekeeper::OPERATION_PROMPT );
 
 				if ( null !== $match ) {
 					$this->finalize( $match, $usage, $meta, false );
@@ -284,7 +384,7 @@ class Result_Capturer {
 			}
 
 			$meta  = $this->extract_meta_from_response( $response );
-			$match = $this->gatekeeper->match_pending( null );
+			$match = $this->gatekeeper->match_pending( null, Gatekeeper::OPERATION_PROMPT );
 
 			if ( null !== $match ) {
 				$this->finalize( $match, $usage, $meta, false );

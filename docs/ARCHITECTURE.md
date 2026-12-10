@@ -70,15 +70,18 @@ exists. The SDK has no token-counting API and no metadata-attach channel.
   (attribution + a fingerprint + a `microtime` timestamp) in a request-scoped
   static registry. It does **not** know tokens yet.
 - Post-request, the **Result_Capturer** receives real token usage from core's
-  `wp_ai_client_after_generate_result` event and **correlates it back** to a
-  pending intent — *by recency*, because the event does not echo the builder
+  `wp_ai_client_after_generate_result` event (embeddings, WP 7.2+:
+  `wp_ai_client_after_generate_embedding`) and **correlates it back** to a
+  pending intent of the same operation — *by recency*, because the event does not echo the builder
   identity (`Gatekeeper::match_pending()` returns the newest un-finalised
   intent, optionally filtered by slug). Two guards keep recency honest: a
   **blocked** prompt discards its intent immediately (no result will arrive for
   it), and intents older than a correlation window
   (`Gatekeeper::MATCH_MAX_AGE_SECONDS`, filter `wp_aiut_match_max_age`) age out
   so an abandoned/errored call can't steal a later, unrelated result — it's left
-  for the shutdown estimate sweep instead.
+  for the shutdown estimate sweep instead. A third: the prevent filters also
+  fire for `is_supported*()` support checks, which never produce a result, so
+  those record no intent at all (DECISIONS.md ADR-13).
 - Because tokens arrive too late to gate *this* request, **enforcement is
   retrospective**: the Enforcer blocks the *next* request once accrued usage has
   already met a hard cap.
@@ -224,8 +227,8 @@ Each class's responsibility, read from its source docblock.
 
 | Class | File | Responsibility |
 |-------|------|----------------|
-| `Gatekeeper` | `class-gatekeeper.php` | Hooks `wp_ai_client_prevent_prompt`. Resolves attribution, records a request-scoped *pending intent*, and (Phase 2) consults the Enforcer to optionally block. Owns the `$pending` registry and the `match_pending()` / `mark_finalized()` correlation API. |
-| `Result_Capturer` | `class-result-capturer.php` | Turns a completed request into a finalised usage row. Primary path: the core `after_generate_result` event (real DTO tokens). Fallbacks: AI-log filter, transporter decorator, chars/4 estimate. Hands the finalised row to `Usage_Recorder::record()`. |
+| `Gatekeeper` | `class-gatekeeper.php` | Hooks `wp_ai_client_prevent_prompt` and (WP 7.2+) `wp_ai_client_prevent_embedding`. Resolves attribution, records a request-scoped *pending intent* tagged with its operation (`prompt`/`embedding`), and (Phase 2) consults the Enforcer to optionally block. Ignores builder support checks (`is_supported*()`, detected on the stack). Owns the `$pending` registry and the `match_pending()` / `mark_finalized()` correlation API. |
+| `Result_Capturer` | `class-result-capturer.php` | Turns a completed request into a finalised usage row. Primary path: the core `after_generate_result` event (real DTO tokens); embeddings: the `after_generate_embedding` event (WP 7.2+). Fallbacks: AI-log filter, transporter decorator, chars/4 estimate. Hands the finalised row to `Usage_Recorder::record()`. |
 | `Chaining_Transporter` | `class-chaining-transporter.php` | Decorator that wraps the SDK's HTTP transporter to observe responses (fallback Path B). Always **chains** (forwards to the inner transporter); never swallows transport. Duck-typed (`send`/`request`/`transport`/`__invoke`) because the SDK interface may be absent at analysis time. |
 
 ### `Attribution/` — figure out who called
@@ -308,9 +311,11 @@ the components those callbacks construct.
 | `plugins_loaded` | `wp-ai-rate-limiter.php` | `Plugin::boot()` (guarded on environment). |
 | `init` | `Plugin::register_runtime()` | Constructs Gatekeeper, Rest_Controller, Threshold_Watcher and calls their `register()`. |
 | `admin_menu` | `Plugin::register_admin()` | Constructs Settings_Page and calls `register()`. |
-| `wp_ai_client_prevent_prompt` (filter, 10/2) | `Gatekeeper::register()` | `observe_prompt()` — attribution + pending intent + enforcement decision. **The only place the plugin can block.** |
+| `wp_ai_client_prevent_prompt` (filter, 10/2) | `Gatekeeper::register()` | `observe_prompt()` — attribution + pending intent + enforcement decision. The pre-request block point (the HTTP guard is the second). Skips `is_supported*()` support checks (ADR-13). |
+| `wp_ai_client_prevent_embedding` (filter, 10/2, WP 7.2+) | `Gatekeeper::register()` | `observe_embedding()` — the same for `wp_ai_client_embedding()` calls; intent tagged `operation = embedding` (ADR-12). |
 | `wp_aiut_attribute` (action, 10/1) | `Caller_Resolver::register()` (called from `Gatekeeper::register()`) | Pushes a self-identified slug onto the stack (high-confidence attribution). |
-| `wp_ai_client_after_generate_result` (action, 10/1) | `Result_Capturer::register()` | **Primary capture** — real DTO tokens. |
+| `wp_ai_client_after_generate_result` (action, 10/1) | `Result_Capturer::register()` | **Primary capture** — real DTO tokens; matches prompt intents only. |
+| `wp_ai_client_after_generate_embedding` (action, 10/1, WP 7.2+) | `Result_Capturer::register()` | Embedding capture — `EmbeddingResult` DTO; matches embedding intents only. |
 | `wpai_request_log_context` (filter, 10/3) | `Result_Capturer::register()` | Fallback Path A (AI logging plugin; no-op when absent). |
 | `init` (prio 5) | `Result_Capturer::register()` | Installs the chaining transporter (fallback Path B). |
 | `shutdown` (prio 100) | `Result_Capturer::register()` | Finalises leftover intents with chars/4 estimates (fallback Path C). |

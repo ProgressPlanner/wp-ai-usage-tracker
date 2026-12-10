@@ -95,3 +95,42 @@ class AIUT_Stub_Enforcer extends Enforcer {
 		return $this->block;
 	}
 }
+
+/**
+ * Stand-in for core's AI Client builders (WP_AI_Client_Prompt_Builder on
+ * 7.0/7.1, the WP_AI_Client_Builder base on 7.2+): its __call() applies the
+ * prevent filter for every proxied method, support checks included, exactly
+ * like core. The class name starts with "WP_AI_Client_" on purpose, since
+ * that is what Gatekeeper::is_support_check() looks for on the stack.
+ *
+ * Lets the support-check detection be tested on any WP version, without the
+ * core builders or a provider.
+ */
+class WP_AI_Client_AIUT_Fake_Builder {
+
+	/**
+	 * Prevent filter this builder applies.
+	 *
+	 * @var string
+	 */
+	private $filter;
+
+	/**
+	 * @param string $filter Prevent filter name.
+	 */
+	public function __construct( $filter = 'wp_ai_client_prevent_prompt' ) {
+		$this->filter = $filter;
+	}
+
+	/**
+	 * Apply the prevent filter for any method name, like core's proxy does for
+	 * is_supported*() and generate_*().
+	 *
+	 * @param string       $name      Method name.
+	 * @param array<mixed> $arguments Arguments (unused).
+	 * @return bool Whether the filter prevented the call.
+	 */
+	public function __call( $name, $arguments ) {
+		return (bool) apply_filters( $this->filter, false, clone $this );
+	}
+}

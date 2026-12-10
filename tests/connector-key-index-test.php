@@ -137,4 +137,101 @@ class Connector_Key_Index_Test extends AIUT_TestCase {
 
 		$this->assertNull( $idx->lookup( [ 'headers' => [ 'x-api-key' => self::KEY ] ], 'https://x/' ) );
 	}
+
+	/**
+	 * Build an index over one connector that authenticates with an application
+	 * password (WP 7.1+), stored as core stores it: an array option.
+	 *
+	 * @param string $password The application password (may contain spaces).
+	 * @return Connector_Key_Index
+	 */
+	private function make_app_password_index( $password ) {
+		update_option(
+			'aiut_test_app_password',
+			[
+				'username' => 'editor-bot',
+				'password' => $password,
+			],
+			false
+		);
+
+		return new class() extends Connector_Key_Index {
+			protected function get_connectors() {
+				return [
+					'remote_wp' => [
+						'type'           => 'spam_filtering',
+						'authentication' => [
+							'method'       => 'application_password',
+							'setting_name' => 'aiut_test_app_password',
+						],
+					],
+				];
+			}
+		};
+	}
+
+	/**
+	 * HTTP Basic auth carries base64("user:pass"); the raw password never
+	 * appears in the request, so the base64 form must be what matches.
+	 */
+	public function test_matches_application_password_basic_auth() {
+		$idx = $this->make_app_password_index( 'abcd efgh ijkl mnop qrst uvwx' );
+
+		$hit = $idx->lookup(
+			[ 'headers' => [ 'Authorization' => 'Basic ' . base64_encode( 'editor-bot:abcd efgh ijkl mnop qrst uvwx' ) ] ],
+			'https://remote.example.com/wp-json/wp/v2/posts'
+		);
+
+		$this->assertSame( 'remote_wp', $hit );
+	}
+
+	/**
+	 * Clients may strip the display spaces from an application password.
+	 */
+	public function test_matches_application_password_without_spaces() {
+		$idx = $this->make_app_password_index( 'abcd efgh ijkl mnop qrst uvwx' );
+
+		$hit = $idx->lookup(
+			[ 'headers' => [ 'Authorization' => 'Basic ' . base64_encode( 'editor-bot:abcdefghijklmnopqrstuvwx' ) ] ],
+			'https://remote.example.com/wp-json/wp/v2/posts'
+		);
+
+		$this->assertSame( 'remote_wp', $hit );
+	}
+
+	/**
+	 * Basic auth for some other account is not attributed to the connector.
+	 */
+	public function test_other_basic_auth_does_not_match() {
+		$idx = $this->make_app_password_index( 'abcd efgh ijkl mnop qrst uvwx' );
+
+		$hit = $idx->lookup(
+			[ 'headers' => [ 'Authorization' => 'Basic ' . base64_encode( 'someone:zzzz yyyy xxxx wwww vvvv uuuu' ) ] ],
+			'https://remote.example.com/wp-json/wp/v2/posts'
+		);
+
+		$this->assertNull( $hit );
+	}
+
+	/**
+	 * An array-valued option on an api_key connector is ignored, not fatal.
+	 */
+	public function test_array_option_on_api_key_connector_is_ignored() {
+		update_option( 'aiut_test_connector_key', [ 'unexpected' => 'shape' ], false );
+
+		$idx = new class() extends Connector_Key_Index {
+			protected function get_connectors() {
+				return [
+					'testprov' => [
+						'authentication' => [
+							'method'       => 'api_key',
+							'setting_name' => 'aiut_test_connector_key',
+						],
+					],
+				];
+			}
+		};
+
+		$this->assertNull( $idx->lookup( [ 'headers' => [ 'x-api-key' => 'whatever-1234567890' ] ], 'https://api.example.com/' ) );
+	}
 }

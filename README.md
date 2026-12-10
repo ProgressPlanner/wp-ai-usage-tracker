@@ -1,7 +1,7 @@
 # AI Usage Tracker
 
-Track and cap **WordPress 7.0 AI Client** usage — per plugin, per user — with an
-admin dashboard and optional, confidence-gated limits.
+Track and cap **WordPress AI Client** usage (WP 7.0+; embeddings on 7.2+) — per plugin,
+per user — with an admin dashboard and optional, confidence-gated limits.
 
 > **Status:** working prototype (v0.1.0). Phase 1 (tracking) and Phase 2 (limits &
 > enforcement) are both built and verified on a live WP 7.0 install. Cost figures are
@@ -22,7 +22,9 @@ cannot see — and then letting you cap it.
 ## What it does
 
 - **Tracks** every AI Client request: tokens (input/output/thinking), provider, model, and
-  estimated cost, attributed to the originating **plugin** and **user/role**.
+  estimated cost, attributed to the originating **plugin** and **user/role**. On WP 7.2+
+  this includes embedding calls (`wp_ai_client_embedding()`), which count as requests and
+  input tokens against the same limits.
 - **Dashboard** at **Tools → AI Usage**: total spend, per-plugin and per-user breakdowns
   (with attribution-confidence badges), a provider/model breakdown, and a usage-over-time
   chart.
@@ -42,6 +44,8 @@ cannot see — and then letting you cap it.
 ## Requirements
 
 - WordPress **7.0+** (the AI Client API ships in core; `wp_ai_client_prompt()` must exist).
+  Tested up to 7.2. Embedding tracking needs 7.2+ (it stays dormant on older versions);
+  application-password connectors (attribution at the HTTP layer) need 7.1+.
 - PHP **7.4+**.
 - At least one configured AI provider (e.g. the *AI Provider for Anthropic* plugin) under
   **Settings → Connectors** for real requests to flow.

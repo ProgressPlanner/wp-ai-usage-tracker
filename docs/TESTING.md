@@ -178,10 +178,38 @@ npx wp-scripts lint-js assets/src     # or: npm run lint:js
 No dedicated JS CI workflow exists today — run it locally before touching the
 dashboard. (Only `cs`, `lint`, `phpstan` have workflows.)
 
+### 3.5 PHPUnit integration suite (`composer test`)
+
+`tests/*-test.php` run on `WP_UnitTestCase` (`tests/bootstrap.php`), so they need
+the WordPress test library, a WordPress core copy, and an **empty, throwaway**
+MySQL database (the suite drops and recreates tables in it). Set it up once with
+`bin/install-wp-tests.sh <db> <user> <pass> [host] [wp-version] [skip-db-create]`.
+`WP_TESTS_DIR` / `WP_CORE_DIR` choose where the library and core go (default
+`$TMPDIR/wordpress-tests-lib` and `$TMPDIR/wordpress/`; the script skips the core
+download when that directory already exists, so delete a half-finished one).
+
+Example used locally (2026-12-10, WP 7.2), with a DB + user that can only touch
+that DB:
+
+```bash
+# once, as the MySQL root user
+mysql -u root -p -e "CREATE DATABASE wp_aiut_tests; CREATE USER 'wp_aiut_tests'@'localhost' IDENTIFIED BY 'wp_aiut_tests'; GRANT ALL PRIVILEGES ON wp_aiut_tests.* TO 'wp_aiut_tests'@'localhost';"
+
+export WP_TESTS_DIR=/path/to/wordpress-tests-lib WP_CORE_DIR=/path/to/wordpress/
+bin/install-wp-tests.sh wp_aiut_tests wp_aiut_tests wp_aiut_tests localhost 7.2 true
+
+WP_TESTS_DIR=/path/to/wordpress-tests-lib composer test
+```
+
+Run it against the newest WP the header says it is tested up to: some tests use
+the real core builders (`wp_ai_client_prompt()`, 7.2's `wp_ai_client_embedding()`)
+and are skipped on versions without them. They need no provider and make no
+network call (the prevent filter fires before model resolution fails).
+
 ### Run-everything one-liner
 
 ```bash
-composer check-cs && composer phpstan && composer lint && npm run build && npx wp-scripts lint-js assets/src
+composer check-cs && composer phpstan && composer lint && composer test && npm run build && npx wp-scripts lint-js assets/src
 ```
 
 ---
@@ -460,6 +488,7 @@ A change is done only when **all** of the following hold:
    - `composer lint` → no parse errors (PHP **7.4-safe** syntax — the CI matrix
      starts at 7.4).
    - `npx wp-scripts lint-js assets/src` → clean (if you touched the dashboard).
+   - `composer test` → green (§3.5).
 2. **Dashboard rebuilt** if you changed `assets/src/**`: `npm run build`,
    and confirm `build/index.js`, `build/index.asset.php`, and
    `build/style-index.css` regenerated. Load **Tools → AI Usage** at

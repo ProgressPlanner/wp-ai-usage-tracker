@@ -51,50 +51,68 @@ class Cost_Calculator {
 		return [
 			// Anthropic. Base-family keys; prefix-matching covers minor versions
 			// such as "claude-opus-4-8".
-			'anthropic/claude-opus-4'   => [
+			'anthropic/claude-opus-4'       => [
 				'input'    => 15.0,
 				'output'   => 75.0,
 				'thinking' => 75.0,
 			],
-			'anthropic/claude-sonnet-4' => [
+			'anthropic/claude-sonnet-4'     => [
 				'input'    => 3.0,
 				'output'   => 15.0,
 				'thinking' => 15.0,
 			],
-			'anthropic/claude-haiku-4'  => [
+			'anthropic/claude-haiku-4'      => [
 				'input'    => 0.80,
 				'output'   => 4.0,
 				'thinking' => 4.0,
 			],
 			// OpenAI.
-			'openai/gpt-5'              => [
+			'openai/gpt-5'                  => [
 				'input'    => 10.0,
 				'output'   => 30.0,
 				'thinking' => 30.0,
 			],
-			'openai/gpt-5-mini'         => [
+			'openai/gpt-5-mini'             => [
 				'input'    => 0.50,
 				'output'   => 2.0,
 				'thinking' => 2.0,
 			],
-			'openai/gpt-4o'             => [
+			'openai/gpt-4o'                 => [
 				'input'    => 2.50,
 				'output'   => 10.0,
 				'thinking' => 10.0,
 			],
 			// Google.
-			'google/gemini-2.5-pro'     => [
+			'google/gemini-2.5-pro'         => [
 				'input'    => 1.25,
 				'output'   => 10.0,
 				'thinking' => 10.0,
 			],
-			'google/gemini-2.5-flash'   => [
+			'google/gemini-2.5-flash'       => [
 				'input'    => 0.30,
 				'output'   => 2.50,
 				'thinking' => 2.50,
 			],
+			// Embedding models (WP 7.2+ wp_ai_client_embedding()). Input-only:
+			// without these rows an embedding call would fall through to the
+			// generic chat-model default and be overstated by ~20-150x.
+			'openai/text-embedding-3-small' => [
+				'input'    => 0.02,
+				'output'   => 0.0,
+				'thinking' => 0.0,
+			],
+			'openai/text-embedding-3-large' => [
+				'input'    => 0.13,
+				'output'   => 0.0,
+				'thinking' => 0.0,
+			],
+			'google/gemini-embedding'       => [
+				'input'    => 0.15,
+				'output'   => 0.0,
+				'thinking' => 0.0,
+			],
 			// Generic fallback used when a specific model is unknown.
-			'__default__/__default__'   => [
+			'__default__/__default__'       => [
 				'input'    => 3.0,
 				'output'   => 15.0,
 				'thinking' => 15.0,

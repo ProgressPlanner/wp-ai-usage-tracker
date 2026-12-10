@@ -28,6 +28,10 @@ defined( 'ABSPATH' ) || exit;
  * wp_get_connectors() absent the index is simply empty and lookup() never
  * matches, so non-AI traffic is untouched.
  *
+ * Connectors that authenticate with an application password (WP 7.1+) are
+ * matched on the HTTP Basic form, base64("username:password"), see
+ * read_application_password_credentials().
+ *
  * Limitation: a caller that transforms the credential before sending (signing,
  * custom encryption) is not matched, because the raw key is not present in the
  * request. The keyless-provider base-URL fallback used by the WordPress/ai
@@ -196,6 +200,10 @@ class Connector_Key_Index {
 	 * @return string[]
 	 */
 	private function read_credentials( array $auth ) {
+		if ( isset( $auth['method'] ) && 'application_password' === $auth['method'] ) {
+			return $this->read_application_password_credentials( $auth );
+		}
+
 		$credentials = [];
 
 		$setting_name = isset( $auth['setting_name'] ) && is_string( $auth['setting_name'] ) ? $auth['setting_name'] : '';
@@ -220,6 +228,64 @@ class Connector_Key_Index {
 			if ( is_string( $value ) && '' !== $value ) {
 				$credentials[] = $value;
 			}
+		}
+
+		return $credentials;
+	}
+
+	/**
+	 * Read the forms an application-password credential can take on the wire.
+	 *
+	 * WP 7.1 added `authentication.method = 'application_password'`: the
+	 * credential is a username + password pair, stored as an array option
+	 * ({username, password}) or as a "username:password" env var / constant.
+	 * Core resolves it with wp_connectors_get_application_password_credentials()
+	 * (env, then constant, then database), so we use that when it exists and
+	 * fall back to reading the array option directly.
+	 *
+	 * A client sends the pair as HTTP Basic auth, i.e. base64("user:pass"), so
+	 * the raw password alone would never match the Authorization header. We
+	 * index the base64 form, the raw "user:pass" (userinfo in a URL), and the
+	 * password itself. Application passwords are shown with spaces that clients
+	 * may strip, so each form is also indexed with the spaces removed.
+	 *
+	 * @param array<string,mixed> $auth Authentication metadata from a connector.
+	 * @return string[]
+	 */
+	private function read_application_password_credentials( array $auth ) {
+		$username = '';
+		$password = '';
+
+		if ( function_exists( 'wp_connectors_get_application_password_credentials' ) ) {
+			$resolved = wp_connectors_get_application_password_credentials( $auth );
+
+			if ( is_array( $resolved ) ) {
+				$username = isset( $resolved['username'] ) && is_string( $resolved['username'] ) ? $resolved['username'] : '';
+				$password = isset( $resolved['password'] ) && is_string( $resolved['password'] ) ? $resolved['password'] : '';
+			}
+		} elseif ( isset( $auth['setting_name'] ) && is_string( $auth['setting_name'] ) && '' !== $auth['setting_name'] ) {
+			$stored = get_option( $auth['setting_name'], [] );
+
+			if ( is_array( $stored ) ) {
+				$username = isset( $stored['username'] ) && is_string( $stored['username'] ) ? $stored['username'] : '';
+				$password = isset( $stored['password'] ) && is_string( $stored['password'] ) ? $stored['password'] : '';
+			}
+		}
+
+		if ( '' === $username || '' === $password ) {
+			return [];
+		}
+
+		$credentials = [];
+		$passwords   = array_unique( [ $password, str_replace( ' ', '', $password ) ] );
+
+		foreach ( $passwords as $variant ) {
+			$pair = $username . ':' . $variant;
+
+			// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- builds the HTTP Basic auth form to match it, never stored.
+			$credentials[] = base64_encode( $pair );
+			$credentials[] = $pair;
+			$credentials[] = $variant;
 		}
 
 		return $credentials;

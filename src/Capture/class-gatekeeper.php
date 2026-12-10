@@ -1,6 +1,6 @@
 <?php
 /**
- * Capture gatekeeper — hooks the pre-request prevent filter (observe-only).
+ * Capture gatekeeper — hooks the pre-request prevent filters (observe-only).
  *
  * @package WP_AIUT
  */
@@ -13,8 +13,9 @@ use WP_AIUT\Enforcement\Enforcer;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * Hooks 'wp_ai_client_prevent_prompt' to observe — and, in Phase 2, optionally
- * enforce — every prompt.
+ * Hooks 'wp_ai_client_prevent_prompt' (and, on WP 7.2+,
+ * 'wp_ai_client_prevent_embedding') to observe — and, in Phase 2, optionally
+ * enforce — every prompt and embedding call.
  *
  * On each prompt we resolve the caller + user, build a fingerprint, and record
  * a "pending intent" in a request-scoped registry. The Result_Capturer later
@@ -84,6 +85,34 @@ class Gatekeeper {
 	const MATCH_MAX_AGE_SECONDS = 300.0;
 
 	/**
+	 * Operation recorded on an intent for a text/image/speech/video prompt.
+	 */
+	const OPERATION_PROMPT = 'prompt';
+
+	/**
+	 * Operation recorded on an intent for an embedding call (WP 7.2+).
+	 */
+	const OPERATION_EMBEDDING = 'embedding';
+
+	/**
+	 * Core prevent filter for prompts (WP 7.0+).
+	 */
+	const PREVENT_PROMPT_FILTER = 'wp_ai_client_prevent_prompt';
+
+	/**
+	 * Core prevent filter for embeddings (WP 7.2+). On older versions it never
+	 * fires, so hooking it is harmless.
+	 */
+	const PREVENT_EMBEDDING_FILTER = 'wp_ai_client_prevent_embedding';
+
+	/**
+	 * How many stack frames is_support_check() inspects for the core builder's
+	 * __call frame. The filter callback sits 4-5 frames below it; the margin
+	 * covers plugins that wrap apply_filters.
+	 */
+	const SUPPORT_CHECK_DEPTH = 15;
+
+	/**
 	 * Constructor: wire collaborators, guarding optional ones.
 	 *
 	 * @param Caller_Resolver|null $resolver        Optional resolver (created if null).
@@ -120,7 +149,10 @@ class Gatekeeper {
 		$this->resolver->register();
 
 		// Observe every prompt pre-request. Priority 10, 2 args (verified API).
-		add_filter( 'wp_ai_client_prevent_prompt', [ $this, 'observe_prompt' ], 10, 2 );
+		add_filter( self::PREVENT_PROMPT_FILTER, [ $this, 'observe_prompt' ], 10, 2 );
+
+		// Same for embeddings (WP 7.2+; never fires on older versions).
+		add_filter( self::PREVENT_EMBEDDING_FILTER, [ $this, 'observe_embedding' ], 10, 2 );
 
 		// Wire the result-capture paths (A: AI-plugin hook, B: transporter, C: estimate).
 		if ( $this->result_capturer instanceof Result_Capturer ) {
@@ -131,20 +163,60 @@ class Gatekeeper {
 	/**
 	 * Callback for 'wp_ai_client_prevent_prompt'.
 	 *
+	 * @param bool  $prevent Whether a prior filter already wants to block.
+	 * @param mixed $builder WP_AI_Client_Prompt_Builder clone (typed loosely on purpose).
+	 * @return bool True to block, otherwise the incoming $prevent.
+	 */
+	public function observe_prompt( $prevent, $builder = null ) {
+		return $this->observe( $prevent, $builder, self::OPERATION_PROMPT );
+	}
+
+	/**
+	 * Callback for 'wp_ai_client_prevent_embedding' (WP 7.2+).
+	 *
+	 * Embeddings are tracked and enforced exactly like prompts: same intent
+	 * registry, same scopes, same Enforcer (see DECISIONS.md, ADR-12).
+	 *
+	 * @param bool  $prevent Whether a prior filter already wants to block.
+	 * @param mixed $builder WP_AI_Client_Embedding_Builder clone (typed loosely on purpose).
+	 * @return bool True to block, otherwise the incoming $prevent.
+	 */
+	public function observe_embedding( $prevent, $builder = null ) {
+		return $this->observe( $prevent, $builder, self::OPERATION_EMBEDDING );
+	}
+
+	/**
+	 * Shared body of the prevent-filter callbacks.
+	 *
 	 * Resolves attribution, records a pending intent, then asks the Enforcer
 	 * whether a hard limit is already breached. Returns true to block when it is;
 	 * otherwise returns $prevent unchanged. The bookkeeping and the enforcement
 	 * decision are each wrapped so a bug fails open and never breaks the request
 	 * (spec §3 / Architecture §1).
 	 *
-	 * @param bool  $prevent Whether a prior filter already wants to block.
-	 * @param mixed $builder WP_AI_Client_Prompt_Builder (typed loosely on purpose).
+	 * Core also applies the prevent filters for the builders' support checks
+	 * (is_supported*()), which make no AI call. Those are skipped entirely: no
+	 * intent (it would never get a result and would be counted as an estimated
+	 * request at shutdown) and no enforcement (see DECISIONS.md, ADR-13).
+	 *
+	 * @param bool   $prevent   Whether a prior filter already wants to block.
+	 * @param mixed  $builder   The builder clone core passes to the filter.
+	 * @param string $operation self::OPERATION_PROMPT or self::OPERATION_EMBEDDING.
 	 * @return bool True to block, otherwise the incoming $prevent.
 	 */
-	public function observe_prompt( $prevent, $builder = null ) {
+	private function observe( $prevent, $builder, $operation ) {
 		$caller      = null;
 		$user        = null;
 		$fingerprint = null;
+
+		try {
+			if ( $this->is_support_check() ) {
+				return $prevent;
+			}
+		} catch ( \Throwable $e ) {
+			// Can't tell: treat it as a real call (the pre-7.2-fix behaviour).
+			unset( $e );
+		}
 
 		try {
 			$caller = $this->resolver->resolve();
@@ -154,6 +226,7 @@ class Gatekeeper {
 
 			self::$pending[ $fingerprint ] = [
 				'fingerprint'  => $fingerprint,
+				'operation'    => $operation,
 				'source_slug'  => $caller['source_slug'],
 				'source_type'  => $caller['source_type'],
 				'confidence'   => $caller['confidence'],
@@ -219,6 +292,44 @@ class Gatekeeper {
 			'role'   => (string) $user['user_role'],
 			'global' => '__all__',
 		];
+	}
+
+	/**
+	 * Whether the prevent filter is being applied for a builder support check.
+	 *
+	 * Core's builders (WP_AI_Client_Prompt_Builder on 7.0/7.1, the shared
+	 * WP_AI_Client_Builder base on 7.2+) apply the prevent filter from their
+	 * __call() proxy both before a generating method (generate_*(),
+	 * convert_text_to_speech*()) and before a support check (is_supported*()).
+	 * The filter arguments are identical in both cases (a fresh clone of the
+	 * builder), so the only place the method name is visible is the __call
+	 * frame on the stack. Every core support-check method starts with
+	 * "is_supported".
+	 *
+	 * Returns false when no such frame is found (e.g. a test or a third party
+	 * applying the filter directly), which keeps the previous behaviour.
+	 *
+	 * @return bool True when the filter fires for an is_supported*() call.
+	 */
+	protected function is_support_check() {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace -- intentional, depth capped, objects not collected.
+		$frames = debug_backtrace( 0, self::SUPPORT_CHECK_DEPTH );
+
+		foreach ( $frames as $frame ) {
+			if ( '__call' !== $frame['function'] || ! isset( $frame['class'] ) ) {
+				continue;
+			}
+
+			if ( 0 !== strpos( $frame['class'], 'WP_AI_Client_' ) ) {
+				continue;
+			}
+
+			$name = isset( $frame['args'][0] ) && is_string( $frame['args'][0] ) ? $frame['args'][0] : '';
+
+			return 0 === strpos( $name, 'is_supported' );
+		}
+
+		return false;
 	}
 
 	/**
@@ -310,10 +421,15 @@ class Gatekeeper {
 	 * not survive to steal a later, unrelated result. Aged-out intents are left
 	 * for the shutdown estimate sweep instead.
 	 *
-	 * @param string|null $slug Optional caller slug to prefer.
+	 * When $operation is given, only intents of that operation match, so a
+	 * prompt result can never finalise an embedding intent and vice versa.
+	 * Intents recorded before the operation field existed count as prompts.
+	 *
+	 * @param string|null $slug      Optional caller slug to prefer.
+	 * @param string|null $operation Optional operation (self::OPERATION_*) to require.
 	 * @return array<string,mixed>|null The matched intent, or null.
 	 */
-	public function match_pending( $slug = null ) {
+	public function match_pending( $slug = null, $operation = null ) {
 		$best     = null;
 		$best_key = null;
 		$min_age  = microtime( true ) - $this->match_max_age();
@@ -325,6 +441,14 @@ class Gatekeeper {
 
 			if ( null !== $slug && $intent['source_slug'] !== $slug ) {
 				continue;
+			}
+
+			if ( null !== $operation ) {
+				$intent_operation = isset( $intent['operation'] ) ? $intent['operation'] : self::OPERATION_PROMPT;
+
+				if ( $intent_operation !== $operation ) {
+					continue;
+				}
 			}
 
 			// Skip intents that have aged out of the correlation window.

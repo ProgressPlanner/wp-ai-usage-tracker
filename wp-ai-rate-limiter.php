@@ -2,9 +2,10 @@
 /**
  * Plugin Name:       AI Usage Tracker
  * Plugin URI:        https://github.com/ilicfilip/wp-ai-usage-tracker
- * Description:       Tracks WordPress 7.0 AI Client usage per plugin and per user (tokens + estimated cost) on a dashboard, and optionally enforces configurable usage limits. Observe-only until a hard limit is configured.
+ * Description:       Tracks WordPress AI Client usage (prompts, and embeddings on WP 7.2+) per plugin and per user (tokens + estimated cost) on a dashboard, and optionally enforces configurable usage limits. Observe-only until a hard limit is configured.
  * Version:           0.1.0
  * Requires at least: 7.0
+ * Tested up to:      7.2
  * Requires PHP:      7.4
  * Author:            Filip Ilic
  * Author URI:        https://emilia.capital
