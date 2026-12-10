@@ -207,6 +207,13 @@ shape changes or the SDK is shaped differently — never as the main path:
 > behind typed DTO getters on `GenerativeAiResult`; the array-shape probing in
 > `Result_Capturer` is fallback-only (see DECISIONS.md).
 
+> **In-browser providers (WebLLM).** A local/WebGPU provider makes **no HTTP call**
+> at inference time, so Path B never sees it — but calls routed through the AI Client
+> still return a full core-event DTO and are caught by the **primary** path like any
+> provider (cost resolves to $0). Only the provider's *raw bridge* path escapes
+> capture. Full analysis and the wiring seam if we ever integrate it: **DECISIONS.md
+> ADR-11**.
+
 ---
 
 ## 4. Component map (`src/`)

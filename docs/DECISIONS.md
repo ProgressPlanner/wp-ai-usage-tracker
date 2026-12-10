@@ -413,3 +413,83 @@ linked labels are added in the REST layer (`get_usage` → `enrich_user_rows()` 
   (e.g. plugin/model scopes, or reserved buckets).
 - **Don't regress to:** storing display names in the counters/events tables, or rendering raw
   ids/slugs in the UI when enrichment fields are present.
+
+---
+
+## ADR-11 — WebLLM (in-browser provider): captured for free via the AI-Client path; the raw bridge path is the only real gap
+
+> **Status: not implemented / investigation notes.** Nothing in this repo touches WebLLM
+> yet. This ADR records what was verified against the **AI Provider for WebLLM** plugin
+> (`ProgressPlanner/ai-provider-for-webllm`, v0.1.0, installed at
+> `wp-content/plugins/ai-provider-for-webllm`) so a future integration decision doesn't
+> re-investigate from scratch. Cross-refs below point at *that* plugin's files, not ours.
+
+**Decision (proposed, deferred).** Do **not** add WebLLM-specific capture code right now.
+When WebLLM matters, prefer to rely on the existing ADR-2 core-event path (which should
+already catch AI-Client-routed WebLLM calls) and only add a small hook for the raw-bridge
+path if we actually use it. Record WebLLM usage at **cost = $0** (see Consequences).
+
+**Context — what WebLLM is.** WebLLM runs an LLM entirely in the visitor's browser via
+WebGPU (model `Qwen3.5-4B-q4f16_1-MLC` in our test, ~3.8 GB). There is **no outbound HTTP
+request at inference time** — inference happens on the local GPU. A PHP-initiated generation
+is *bridged* to an open wp-admin browser tab (the "worker"): PHP enqueues a job row in
+`{prefix}ai_webllm_jobs`, the worker long-polls a REST endpoint, runs
+`engine.chat.completions.create()` in the browser, and POSTs the OpenAI-shaped completion
+back. Only works while an admin (`manage_options`, filter
+`ai_provider_webllm_worker_capability`) has an admin tab open with the model loaded; no
+headless path. The model download comes from `huggingface.co` (weights/tokenizer/config) +
+`raw.githubusercontent.com` (the `.wasm` kernel) + `esm.run`/jsDelivr (the `@mlc-ai/web-llm`
+library); cached per-origin × per-browser-profile, **not** per WP user — so every admin's
+browser re-downloads it once.
+
+**Why our capture behaviour is path-dependent — the key finding.** Whether we see a WebLLM
+call at all depends on *how it was invoked*:
+
+- **Via the AI Client** (`AiClient::prompt(...)->usingModel('Qwen3.5-4B-q4f16_1-MLC')
+  ->generateText()`, or any feature that routes through the client): the request goes through
+  `WebLlmTextGenerationModel::generateTextResult()`
+  (`src/Models/WebLlmTextGenerationModel.php`), which **returns a real
+  `GenerativeAiResult`** with a populated `TokenUsage`
+  (`prompt_tokens`/`completion_tokens`/`total_tokens`), `getProviderMetadata()->getId()` =
+  `webllm`, and `getModelMetadata()->getId()` = the model id. That is *exactly* the DTO shape
+  our **ADR-2 primary path** reads off `wp_ai_client_after_generate_result`. So this path
+  **should be captured automatically with zero changes** — the core event is
+  provider-agnostic (it already catches Anthropic the same way). **Not yet verified live**
+  for WebLLM; verify by routing one client call and checking a row lands (expect
+  `estimated = 0`, real tokens, `provider = webllm`).
+- **Via the raw bridge** (`WebLlmBridge::run($payload)` called directly — e.g. the WP-CLI
+  smoke test we ran): this **bypasses the AI Client entirely**. No `generateTextResult`, no
+  core event, no DTO — so **none of our capture paths fire** (ADR-2 primary needs the event;
+  the transporter decorator needs an HTTP call that never happens; the shutdown chars/4
+  estimate never has an intent to finalise). This is the **only genuine gap**. It's also a
+  niche path — most real usage would go through the AI Client.
+
+**Consequences / how to wire it if we ever do.**
+- **Cost is correctly $0.** `Cost_Calculator::cost_micros('webllm', ...)`
+  (`src/Accounting/class-cost-calculator.php`) has no price row for `webllm`, so
+  longest-PREFIX matching (ADR-6) misses and returns 0 micros. That is the *true* story —
+  WebLLM has no per-token cost — so a WebLLM row shows real token counts at $0. No pricing
+  work needed; do **not** invent a fake price.
+- **If we want the raw-bridge path too**, the clean seam is the WebLLM plugin's
+  `WebLlmBridge::completeJob()` / the REST `/result` handler
+  (`src/Bridge/RestController.php`): read the completion's `usage` block and call
+  `Usage_Recorder::record([... 'provider' => 'webllm', 'model' => <id>, 'input_tokens',
+  'output_tokens', 'thinking_tokens' => 0, 'estimated' => 0 ])`
+  (`src/Accounting/class-usage-recorder.php`). The WebLLM plugin fires **no action** at that
+  point today, so this needs either a tiny upstream `do_action` (PR to their plugin) or us
+  hooking the REST response. Prefer the AI-Client path over this whenever possible — it needs
+  no upstream change and reuses ADR-2.
+- **Enforcement (Phase 2) is mostly moot for WebLLM.** Our enforcement exists to cap *spend*
+  and *rate* on shared paid keys (ADR-1). WebLLM has no spend and its own natural throttle
+  (one browser, one GPU, admin-only). Tracking it is at most an **analytics** signal
+  (local vs. cloud volume), not a billing/limit signal — factor that into whether it's worth
+  any code at all.
+- **Attribution caveat.** WebLLM calls are admin-initiated from wp-admin, so ADR-5 backtrace
+  attribution applies normally on the AI-Client path. The raw-bridge path (if hooked at
+  `/result`) runs in the *worker's* REST request, not the *caller's* request — so caller
+  attribution would be lost there unless the job row also carries the originating caller.
+  Another reason to prefer the AI-Client path.
+- **Don't regress to:** assuming WebLLM is invisible to us because "it makes no HTTP call."
+  That's only true of the raw-bridge path. The AI-Client path produces a full core-event DTO
+  and should flow through ADR-2 like any other provider — check that first before writing new
+  capture code.
