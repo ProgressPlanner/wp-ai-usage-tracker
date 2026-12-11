@@ -336,7 +336,7 @@ class Gatekeeper {
 	 * Build a fingerprint for a pending intent.
 	 *
 	 * Combines the caller slug, a stable hash of the builder (serialized when
-	 * possible, else spl_object_hash), and a monotonic per-request counter so
+	 * possible, else spl_object_id), and a monotonic per-request counter so
 	 * even identical prompts from the same caller get distinct keys.
 	 *
 	 * @param string $slug    Resolved caller slug.
@@ -355,7 +355,7 @@ class Gatekeeper {
 	 * Derive a stable hash for the builder object.
 	 *
 	 * Prefers a serialized representation (stable across calls with identical
-	 * content) and falls back to spl_object_hash for unserializable builders.
+	 * content) and falls back to spl_object_id for unserializable builders.
 	 *
 	 * @param mixed $builder The prompt builder, or null.
 	 * @return string 32-char md5 hash.
@@ -370,7 +370,7 @@ class Gatekeeper {
 			return md5( $serialized );
 		} catch ( \Throwable $e ) {
 			unset( $e );
-			return md5( spl_object_hash( $builder ) );
+			return md5( (string) spl_object_id( $builder ) );
 		}
 	}
 
