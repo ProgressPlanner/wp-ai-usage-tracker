@@ -146,7 +146,7 @@ custom alert channels, pricing overrides, capability/recipient filters) and a RE
 wp-ai-rate-limiter.php     bootstrap: constants, autoloader, activation guard
 uninstall.php              drops tables/options (opt-in)
 src/                       PHP, namespace \WP_AIUT\ (class-{kebab}.php)
-  Capture/                 prevent_prompt hook, result capture, transporter decorator
+  Capture/                 prevent_prompt hook, result capture
   Attribution/             caller + user resolution (self-ID / backtrace / unknown)
   Accounting/              usage recorder, atomic counters, cost calculator
   Data/                    schema (dbDelta), usage repository

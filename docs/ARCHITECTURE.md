@@ -46,10 +46,8 @@ invariant is load-bearing and is enforced in three concrete places:
    false, and catches every `\Throwable` to return `false`
    (`src/Enforcement/class-enforcer.php`). With no hard limits the plugin
    behaves *identically* to observe-only Phase 1.
-3. Every capture path (`Result_Capturer`, `Chaining_Transporter`) wraps its
-   observation in `try/catch` so a bug in token extraction can never break the
-   AI request — only the forwarding to the real transporter is left
-   un-swallowed.
+3. Every capture path (`Result_Capturer`) wraps its observation in
+   `try/catch` so a bug in token extraction can never break the AI request.
 
 ---
 
@@ -189,7 +187,7 @@ means a low-confidence attribution is never used to single out a plugin.
 ### Fallback capture paths (used only when the core event is absent)
 
 The primary path is `wp_ai_client_after_generate_result` (real DTO tokens,
-`estimated = 0`). `Result_Capturer::register()` also wires three fallbacks, in
+`estimated = 0`). `Result_Capturer::register()` also wires two fallbacks, in
 descending priority. They exist so the plugin functions even when the core event
 shape changes or the SDK is shaped differently — never as the main path:
 
@@ -197,21 +195,20 @@ shape changes or the SDK is shaped differently — never as the main path:
   plugin, signature `($context, $decoded, $log_data)`, prio 10/3). *Optional*;
   the filter is cheap to hook and simply never fires when the plugin is absent.
   We read usage and return `$context` unchanged.
-- **Path B — chaining HTTP transporter** (`Chaining_Transporter`, installed on
-  `init` prio 5 via the SDK's `setHttpTransporter()`). It **chains** any existing
-  transporter and never replaces it; when none is set it resolves the SDK's own
-  default and wraps *that* so the chain still terminates in real transport. All
-  SDK touch points are runtime-guarded.
 - **Path C — chars/4 estimate** (`shutdown` prio 100). Any still-pending intent
   is finalised with `floor(prompt_chars / 4)` input tokens and `estimated = 1`,
   so counters still move and the dashboard can flag the row as estimated.
+
+There is no Path B any more: the HTTP transporter decorator was removed because
+the core event always fires on the supported WordPress versions (DECISIONS.md
+ADR-15).
 
 > **Do not regress** to probing array shapes for token usage. The real data lives
 > behind typed DTO getters on `GenerativeAiResult`; the array-shape probing in
 > `Result_Capturer` is fallback-only (see DECISIONS.md).
 
 > **In-browser providers (WebLLM).** A local/WebGPU provider makes **no HTTP call**
-> at inference time, so Path B never sees it — but calls routed through the AI Client
+> at inference time — but calls routed through the AI Client
 > still return a full core-event DTO and are caught by the **primary** path like any
 > provider (cost resolves to $0). Only the provider's *raw bridge* path escapes
 > capture. Full analysis and the wiring seam if we ever integrate it: **DECISIONS.md
@@ -228,8 +225,7 @@ Each class's responsibility, read from its source docblock.
 | Class | File | Responsibility |
 |-------|------|----------------|
 | `Gatekeeper` | `class-gatekeeper.php` | Hooks `wp_ai_client_prevent_prompt` and (WP 7.2+) `wp_ai_client_prevent_embedding`. Resolves attribution, records a request-scoped *pending intent* tagged with its operation (`prompt`/`embedding`), and (Phase 2) consults the Enforcer to optionally block. Ignores builder support checks (`is_supported*()`, detected on the stack). Owns the `$pending` registry and the `match_pending()` / `mark_finalized()` correlation API. |
-| `Result_Capturer` | `class-result-capturer.php` | Turns a completed request into a finalised usage row. Primary path: the core `after_generate_result` event (real DTO tokens); embeddings: the `after_generate_embedding` event (WP 7.2+). Fallbacks: AI-log filter, transporter decorator, chars/4 estimate. Hands the finalised row to `Usage_Recorder::record()`. |
-| `Chaining_Transporter` | `class-chaining-transporter.php` | Decorator that wraps the SDK's HTTP transporter to observe responses (fallback Path B). Always **chains** (forwards to the inner transporter); never swallows transport. Duck-typed (`send`/`request`/`transport`/`__invoke`) because the SDK interface may be absent at analysis time. |
+| `Result_Capturer` | `class-result-capturer.php` | Turns a completed request into a finalised usage row. Primary path: the core `after_generate_result` event (real DTO tokens); embeddings: the `after_generate_embedding` event (WP 7.2+). Fallbacks: AI-log filter, chars/4 estimate. Hands the finalised row to `Usage_Recorder::record()`. |
 
 ### `Attribution/` — figure out who called
 
@@ -317,7 +313,6 @@ the components those callbacks construct.
 | `wp_ai_client_after_generate_result` (action, 10/1) | `Result_Capturer::register()` | **Primary capture** — real DTO tokens; matches prompt intents only. |
 | `wp_ai_client_after_generate_embedding` (action, 10/1, WP 7.2+) | `Result_Capturer::register()` | Embedding capture — `EmbeddingResult` DTO; matches embedding intents only. |
 | `wpai_request_log_context` (filter, 10/3) | `Result_Capturer::register()` | Fallback Path A (AI logging plugin; no-op when absent). |
-| `init` (prio 5) | `Result_Capturer::register()` | Installs the chaining transporter (fallback Path B). |
 | `shutdown` (prio 100) | `Result_Capturer::register()` | Finalises leftover intents with chars/4 estimates (fallback Path C). |
 | `rest_api_init` | `Rest_Controller::register()` | Registers all `wp-aiut/v1` routes. |
 | `admin_enqueue_scripts` | `Settings_Page::register()` | Enqueues the React build on its own screen only. |
@@ -326,7 +321,7 @@ the components those callbacks construct.
 
 See [HOOKS.md](./HOOKS.md) for full signatures, the public extension hooks
 (`wp_aiut_blocked`, `_notify`, `_alert_email`, `_capability`,
-`_pricing`, `_chars_per_token`, `_sdk_client`, `_default_transporter`), and the
+`_pricing`, `_chars_per_token`), and the
 REST route table.
 
 ---
