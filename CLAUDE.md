@@ -100,7 +100,6 @@ This is the **primary, reliable** capture source — real tokens + provider/mode
 from the DTO, `estimated = 0`. It is hooked in `class-result-capturer.php`
 (`capture_from_core_event`). The other paths are fallbacks only:
   - Optional `wpai_request_log_context` filter (AI logging plugin; not usually present).
-  - Transporter decoration via `setHttpTransporter()` (chain, never replace) — best-effort.
   - chars/4 estimate (`estimated = 1`) — last resort when no real tokens arrive.
 
 > History: the original design relied on transporter/array-shape guessing and produced
@@ -140,8 +139,7 @@ src/
   class-plugin.php                wiring (hooks capture/rest/admin)
   Capture/
     class-gatekeeper.php          hooks wp_ai_client_prevent_prompt + _prevent_embedding (7.2); skips is_supported*() checks; pending-intent registry (typed prompt/embedding); enrich_latest_intent() upgrades an intent to exact
-    class-result-capturer.php     primary: wp_ai_client_after_generate_result event (real DTO tokens); embeddings: _after_generate_embedding (7.2); fallbacks: wpai hook / transporter / estimate
-    class-chaining-transporter.php fallback decorator that chains, never replaces
+    class-result-capturer.php     primary: wp_ai_client_after_generate_result event (real DTO tokens); embeddings: _after_generate_embedding (7.2); fallbacks: wpai hook / estimate
     class-connector-key-index.php builds {credential -> connector_id} from core wp_get_connectors() (api_key + 7.1 application_password, incl. its Basic-auth form); scans a request's URL+headers for a configured key
     class-http-guard.php          hooks pre_http_request; exact connector attribution + optional enforcement (2nd enforce point); OBSERVE ONLY until a hard limit; fails open
   Attribution/

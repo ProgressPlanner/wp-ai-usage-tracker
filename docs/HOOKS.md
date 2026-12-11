@@ -29,8 +29,6 @@ update this file in the same change.
 | [`wp_aiut_capability`](#wp_aiut_capability) | filter | `Admin\Rest_Controller` | Override the capability required for the REST API / dashboard. |
 | [`wp_aiut_chars_per_token`](#wp_aiut_chars_per_token) | filter | `Capture\Result_Capturer` | Override the chars→token divisor for the estimate fallback. |
 | [`wp_aiut_match_max_age`](#wp_aiut_match_max_age) | filter | `Capture\Gatekeeper` | Correlation window (seconds) for matching a result back to a pending intent. |
-| [`wp_aiut_sdk_client`](#wp_aiut_sdk_client) | filter | `Capture\Result_Capturer` | Hand the plugin the SDK client object for transporter decoration. |
-| [`wp_aiut_default_transporter`](#wp_aiut_default_transporter) | filter | `Capture\Chaining_Transporter` | Hand the plugin the SDK default transporter to wrap (Path B). |
 
 ### Core / SDK hooks the plugin consumes
 
@@ -433,76 +431,6 @@ add_filter( 'wp_aiut_match_max_age', function () {
 
 ---
 
-### `wp_aiut_sdk_client`
-
-Filters the SDK **client/registry** object the plugin tries to decorate for Path B
-(transporter‑based capture). Auto‑discovery probes a few known static accessors; this filter
-lets you hand the plugin the exact object that owns the HTTP transporter when discovery
-fails. Path B is a **best‑effort fallback** — the primary capture path is the core result
-event, so most sites never need this.
-
-- **Type:** filter.
-- **Applied in:** `src/Capture/class-result-capturer.php`, inside
-  `Result_Capturer::locate_sdk_client()` (called from `install_transporter_decorator()` on
-  `init`, priority 5).
-- **Signature:**
-
-  ```php
-  $client = apply_filters( 'wp_aiut_sdk_client', object|null $client );
-  ```
-
-  | Param | Type | Description |
-  | --- | --- | --- |
-  | `$client` | `object\|null` | Default `null`. The returned object is only used if it `is_object()` **and** `method_exists( $client, 'setHttpTransporter' )`. |
-
-**Example — supply your SDK singleton:**
-
-```php
-add_filter( 'wp_aiut_sdk_client', function ( $client ) {
-    if ( class_exists( '\\My\\Sdk\\Client' ) ) {
-        return \My\Sdk\Client::instance(); // must expose setHttpTransporter().
-    }
-    return $client;
-} );
-```
-
----
-
-### `wp_aiut_default_transporter`
-
-Filters the SDK **default HTTP transporter** that the `Chaining_Transporter` wraps when no
-existing transporter is set (the AI‑plugin‑absent Path B scenario). Auto‑discovery tries to
-construct a known transporter class with no required constructor args; this filter overrides
-that.
-
-- **Type:** filter.
-- **Applied in:** `src/Capture/class-chaining-transporter.php`, inside
-  `Chaining_Transporter::resolve_default_transporter()`.
-- **Signature:**
-
-  ```php
-  $transporter = apply_filters( 'wp_aiut_default_transporter', object|null $transporter );
-  ```
-
-  | Param | Type | Description |
-  | --- | --- | --- |
-  | `$transporter` | `object\|null` | Default `null`. If an object is returned it is wrapped (and chained); the decorator forwards to it via the first of `send` / `request` / `transport` / `__invoke` that exists. |
-
-> **Always chains, never replaces.** The decorator forwards untouched arguments to the
-> inner transporter and returns its response unmodified — it only *peeks* at the response
-> for token usage. If you supply a transporter here, it becomes the terminal real transport
-> of the chain.
-
-**Example:**
-
-```php
-add_filter( 'wp_aiut_default_transporter', function ( $transporter ) {
-    return new \My\Sdk\Http\Transporter(); // must expose send()/request()/transport()/__invoke().
-} );
-```
-
----
-
 ## Core / SDK hooks consumed
 
 These are **not** plugin‑provided — they belong to WordPress core (the AI Client, 7.0+;
@@ -602,8 +530,8 @@ gracefully):
 
 The captured usage is matched to the most recent un‑finalised **prompt** intent
 (`Gatekeeper::match_pending( null, Gatekeeper::OPERATION_PROMPT )`) and finalised through `Usage_Recorder::record()` with
-`estimated = 0`. This path yields **real** tokens + provider/model. The transporter
-decorator (Path B) and the `shutdown` chars/4 estimate (Path C) are fallbacks only.
+`estimated = 0`. This path yields **real** tokens + provider/model. The optional
+logging filter (Path A) and the `shutdown` chars/4 estimate (Path C) are fallbacks only.
 
 > Don't regress to probing array shapes for token usage — the data lives behind typed DTO
 > getters. The historical transporter‑guessing design produced `output_tokens = 0`, no
@@ -811,6 +739,5 @@ Delete a limit. **Response:** `{ deleted: bool }` from `Limit_Repository::delete
 
 The literal hook names `wp_aiut_blocked`, `wp_aiut_notify`,
 `wp_aiut_usage_recorded`, `wp_aiut_alert_email`,
-`wp_aiut_chars_per_token`, `wp_aiut_sdk_client`, and
-`wp_aiut_default_transporter` are passed inline (not class constants) at their
+and `wp_aiut_chars_per_token` are passed inline (not class constants) at their
 fire sites listed above.

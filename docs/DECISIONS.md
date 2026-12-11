@@ -38,7 +38,7 @@ than useless.
 - `Gatekeeper::observe_prompt()` (`src/Capture/class-gatekeeper.php`) wraps the
   bookkeeping in `try/catch(\Throwable)` and only calls the Enforcer *after* the intent is
   recorded; `Enforcer::should_block()` wraps its whole body and returns `false` on any
-  `\Throwable`. Result capture, transporter decoration, attribution — all
+  `\Throwable`. Result capture, attribution — all
   `try/catch(\Throwable)` with the catch swallowing the error.
 
 **Consequences.**
@@ -98,11 +98,10 @@ gracefully rather than fatalling. The file passes `php -l` with the SDK entirely
   abandoned/errored intent ages out and is left for the shutdown estimate sweep rather than
   mis-pairing a later real result. **Don't regress to:** matching un-finalised intents of
   unbounded age, or leaving a blocked call's intent live.
-- The other three paths still exist as **fallbacks only**, in priority order: Path A the
-  optional `wpai_request_log_context` filter (AI logging plugin, usually absent), Path B
-  the chaining transporter decorator (`Chaining_Transporter`, chains via
-  `setHttpTransporter()` — **never replaces** an existing transporter), Path C a chars/4
-  estimate swept on `shutdown` and flagged `estimated = 1`.
+- Two other paths exist as **fallbacks only**, in priority order: Path A the
+  optional `wpai_request_log_context` filter (AI logging plugin, usually absent) and Path C
+  a chars/4 estimate swept on `shutdown` and flagged `estimated = 1`. Path B, the
+  transporter decorator, was removed (ADR-15).
 - **Don't regress to:** probing array shapes / transporter internals for token usage as
   the *primary* source. The reliable data is behind typed DTO getters on the core event.
   If output tokens come back 0 or provider/model are blank, suspect the core event path
@@ -460,7 +459,7 @@ call at all depends on *how it was invoked*:
 - **Via the raw bridge** (`WebLlmBridge::run($payload)` called directly — e.g. the WP-CLI
   smoke test we ran): this **bypasses the AI Client entirely**. No `generateTextResult`, no
   core event, no DTO — so **none of our capture paths fire** (ADR-2 primary needs the event;
-  the transporter decorator needs an HTTP call that never happens; the shutdown chars/4
+  the shutdown chars/4
   estimate never has an intent to finalise). This is the **only genuine gap**. It's also a
   niche path — most real usage would go through the AI Client.
 
@@ -598,3 +597,23 @@ also never matched. Application passwords are displayed with spaces that clients
 **Consequences.** Exact attribution and HTTP-layer enforcement now cover
 application-password connectors. Credentials are still only held in memory for the scan,
 never stored or logged.
+
+---
+
+## ADR-15 — The HTTP transporter decorator (Path B) is removed
+
+**Decision.** Remove `Chaining_Transporter`, `Result_Capturer::install_transporter_decorator()`
+and its helpers, and the `wp_aiut_sdk_client` and `wp_aiut_default_transporter` filters.
+
+**Why.** Path B existed for an AI Client without the `wp_ai_client_after_generate_result`
+event. The plugin requires WordPress 7.0, and every version from 7.0 fires that event for
+every AI Client call, so Path B had nothing left to catch. It also never installed: it looked
+for the SDK through `AiClient::instance()`, `AiClient::getInstance()` and
+`ProviderRegistry::instance()`, none of which exist (the entry point is
+`AiClient::defaultRegistry()`), and its default-transporter class names did not exist either.
+Fixing those lookups would have switched on a second capture path next to the core event for
+the same calls, with nothing testing how the two interact.
+
+**Consequences.** Less code that looked load-bearing but never ran. A site that hooked either
+removed filter loses nothing, since neither filter could have taken effect. **Don't regress
+to:** capturing usage from the HTTP transport while the core event exists.

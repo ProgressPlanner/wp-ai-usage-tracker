@@ -13,17 +13,14 @@ defined( 'ABSPATH' ) || exit;
  * Captures real (or estimated) token usage after an AI request completes and
  * finalises the matching pending intent recorded by the Gatekeeper.
  *
- * Three paths, in priority order (spec §3 / Architecture §3):
+ * Fallback paths, in priority order (spec §3 / Architecture §3):
  *   - Path A: the WordPress/ai logging plugin's 'wpai_request_log_context'
  *             filter (10,3) — accurate, post-completion token usage.
- *   - Path B: a transporter decorator installed via the SDK's public
- *             setHttpTransporter(). CHAINS any existing transporter, never
- *             replaces it (Architecture §3B / §12).
  *   - Path C: a chars/4 heuristic estimate, flagged estimated = true, used when
  *             no real tokens arrive for a pending intent.
  *
  * Embeddings (WP 7.2+) have their own primary path, the core
- * 'wp_ai_client_after_generate_embedding' event. Paths A and B only finalise
+ * 'wp_ai_client_after_generate_embedding' event. Path A only finalises
  * prompt intents; an embedding intent is finalised by its event or, failing
  * that, by the Path C sweep.
  *
@@ -39,8 +36,7 @@ class Result_Capturer {
 	 * GenerativeAiResult) and take tokens from its getTokenUsage() DTO and
 	 * provider/model from its getProviderMetadata()/getModelMetadata() DTOs.
 	 * This is the most reliable capture source — real usage straight from the
-	 * SDK — so it takes priority over the optional logging filter and the
-	 * transporter decorator.
+	 * SDK — so it takes priority over the optional logging filter.
 	 */
 	const CORE_RESULT_ACTION = 'wp_ai_client_after_generate_result';
 
@@ -95,10 +91,6 @@ class Result_Capturer {
 		// Path A: only meaningful when the AI logging plugin is present, but the
 		// filter is cheap to hook regardless — it simply never fires otherwise.
 		add_filter( self::AI_LOG_FILTER, [ $this, 'capture_from_ai_log' ], 10, 3 );
-
-		// Path B: attempt to install a chaining transporter decorator. Guarded
-		// internally; a no-op when the SDK is not loadable.
-		add_action( 'init', [ $this, 'install_transporter_decorator' ], 5 );
 
 		// Path C: sweep any still-pending intents at end of request and finalise
 		// them with an estimate so counters still move.
@@ -324,80 +316,9 @@ class Result_Capturer {
 	}
 
 	/**
-	 * Path B — install a chaining transporter decorator on the SDK.
-	 *
-	 * Heavily guarded: the SDK classes may not be autoloadable at static
-	 * analysis time, so every interaction is behind function_exists /
-	 * class_exists / method_exists and duck-typing. If an existing transporter
-	 * is set we DECORATE it (chain), never replace it.
-	 *
-	 * @return void
-	 */
-	public function install_transporter_decorator() {
-		try {
-			$client = $this->locate_sdk_client();
-
-			if ( null === $client ) {
-				return; // SDK not present / not locatable — Paths A & C cover us.
-			}
-
-			// Must be able to both read and set the transporter to chain safely.
-			if ( ! method_exists( $client, 'setHttpTransporter' ) ) {
-				return;
-			}
-
-			$existing = null;
-
-			if ( method_exists( $client, 'getHttpTransporter' ) ) {
-				// phpcs:ignore WordPress.NamingConventions.ValidVariableName.UsedPropertyNotSnakeCase -- third-party SDK method name.
-				$existing = $client->getHttpTransporter();
-			}
-
-			$decorator = new Chaining_Transporter( $existing, $this );
-
-			// Only install if the decorator satisfies the transporter contract.
-			if ( $decorator->is_compatible() ) {
-				$client->setHttpTransporter( $decorator );
-			}
-		} catch ( \Throwable $e ) {
-			// A failed decoration must never break AI requests; fall through to
-			// Paths A and C.
-			unset( $e );
-		}
-	}
-
-	/**
-	 * Callback for the transporter decorator after a response is observed.
-	 *
-	 * Extracts token usage from a raw SDK response and finalises the most
-	 * recent matching pending intent.
-	 *
-	 * @param mixed $response The SDK response object/array.
-	 * @return void
-	 */
-	public function on_transporter_response( $response ) {
-		try {
-			$usage = $this->extract_usage_from_response( $response );
-
-			if ( null === $usage ) {
-				return;
-			}
-
-			$meta  = $this->extract_meta_from_response( $response );
-			$match = $this->gatekeeper->match_pending( null, Gatekeeper::OPERATION_PROMPT );
-
-			if ( null !== $match ) {
-				$this->finalize( $match, $usage, $meta, false );
-			}
-		} catch ( \Throwable $e ) {
-			unset( $e );
-		}
-	}
-
-	/**
 	 * Path C — finalise any leftover pending intents with an estimate.
 	 *
-	 * Runs late on 'shutdown'. Anything not already finalised by Path A or B
+	 * Runs late on 'shutdown'. Anything not already finalised by the core events or Path A
 	 * gets a chars/4 estimate and is marked estimated = true so the dashboard
 	 * can flag it.
 	 *
@@ -594,126 +515,6 @@ class Result_Capturer {
 			'model'    => $model,
 			'slug'     => $slug,
 		];
-	}
-
-	/**
-	 * Extract token usage from a raw SDK transporter response (Path B).
-	 *
-	 * @param mixed $response The SDK response.
-	 * @return array{input:int,output:int,thinking:int}|null
-	 */
-	private function extract_usage_from_response( $response ) {
-		// Many SDK responses expose a body/json accessor; probe object methods
-		// and array shapes defensively.
-		$candidates = [];
-
-		if ( is_object( $response ) ) {
-			foreach ( [ 'getDecodedBody', 'getBody', 'toArray', 'getData', 'getUsage' ] as $method ) {
-				if ( method_exists( $response, $method ) ) {
-					try {
-						$candidates[] = $response->$method();
-					} catch ( \Throwable $e ) {
-						unset( $e );
-					}
-				}
-			}
-		}
-
-		$candidates[] = $response;
-
-		foreach ( $candidates as $candidate ) {
-			$decoded = $candidate;
-
-			if ( is_string( $candidate ) ) {
-				$json = json_decode( $candidate, true );
-
-				if ( is_array( $json ) ) {
-					$decoded = $json;
-				}
-			}
-
-			$usage = $this->probe_usage_shape( $decoded );
-
-			if ( null !== $usage ) {
-				return $usage;
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Extract provider/model from a raw SDK transporter response (Path B).
-	 *
-	 * @param mixed $response The SDK response.
-	 * @return array{provider:string,model:string,slug:null}
-	 */
-	private function extract_meta_from_response( $response ) {
-		$provider = '';
-		$model    = '';
-
-		$arr = $this->to_array( $response );
-
-		if ( is_array( $arr ) ) {
-			$provider = (string) $this->first_string( $arr, [ 'provider', 'provider_slug' ] );
-			$model    = (string) $this->first_string( $arr, [ 'model', 'model_slug', 'modelId' ] );
-		}
-
-		return [
-			'provider' => $provider,
-			'model'    => $model,
-			'slug'     => null,
-		];
-	}
-
-	/**
-	 * Locate the SDK client/registry exposing setHttpTransporter().
-	 *
-	 * Probes a small set of likely entry points without hard-coding a single
-	 * class, and returns the first object that exposes the method. Returns null
-	 * when the SDK is not loadable.
-	 *
-	 * @return object|null
-	 */
-	private function locate_sdk_client() {
-		/**
-		 * Filter the SDK client object used for transporter decoration.
-		 *
-		 * Lets a site/integration hand us the exact object that owns the
-		 * transporter when auto-discovery cannot find it.
-		 *
-		 * @param object|null $client Discovered client, or null.
-		 */
-		$filtered = apply_filters( 'wp_aiut_sdk_client', null );
-
-		if ( is_object( $filtered ) && method_exists( $filtered, 'setHttpTransporter' ) ) {
-			return $filtered;
-		}
-
-		// Candidate static accessors observed in php-ai-client style SDKs.
-		$candidates = [
-			[ '\\WordPress\\AiClient\\AiClient', 'instance' ],
-			[ '\\WordPress\\AiClient\\AiClient', 'getInstance' ],
-			[ '\\WordPress\\AiClient\\ProviderRegistry', 'instance' ],
-		];
-
-		foreach ( $candidates as $candidate ) {
-			list( $class, $method ) = $candidate;
-
-			if ( class_exists( $class ) && method_exists( $class, $method ) ) {
-				try {
-					$obj = call_user_func( [ $class, $method ] );
-
-					if ( is_object( $obj ) && method_exists( $obj, 'setHttpTransporter' ) ) {
-						return $obj;
-					}
-				} catch ( \Throwable $e ) {
-					unset( $e );
-				}
-			}
-		}
-
-		return null;
 	}
 
 	/**
