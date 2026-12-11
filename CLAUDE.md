@@ -5,7 +5,7 @@ Guidance for working in this repository.
 ## What this is
 
 **AI Usage Tracker** (slug `wp-aiut`) — a WordPress plugin that observes
-every **WordPress 7.0 AI Client** request, attributes it to the originating plugin and
+every **WordPress 7.0+ AI Client** request (prompts; embeddings on 7.2+), attributes it to the originating plugin and
 user, and records tokens + estimated cost.
 
 WP 7.0 ships AI in core with a single shared provider key that *any* plugin can spend
@@ -55,6 +55,31 @@ privately by the maintainer and are not part of this public repository.
 - Errors are `WP_Error`, **not** exceptions (the WP wrapper catches SDK exceptions).
 - The SDK has **no** token counter and **no** metadata-attach channel — so attribution
   must be *inferred*, and pre-request token counts can only be *estimated*.
+- The prevent filter fires from the builder's `__call()` for generating methods **and** for
+  `is_supported*()` support checks, with identical args (a fresh clone). The Gatekeeper
+  skips support checks by finding the `__call` frame on the stack (DECISIONS ADR-13).
+
+### WP 7.1 / 7.2 additions (verified against WP 7.2 core, 2026-12-10)
+
+Plugin header: `Requires at least: 7.0`, `Tested up to: 7.2`. Everything below is optional
+at runtime: on older versions the hooks never fire / functions are `function_exists`-guarded.
+
+- **7.2 embeddings:** `wp_ai_client_embedding( ...$input )` → `WP_AI_Client_Embedding_Builder`
+  (model must be set via `using_model()`/`using_provider_model()`). Filter
+  `wp_ai_client_prevent_embedding` (`bool $prevent, WP_AI_Client_Embedding_Builder $clone`,
+  fires for `generate_embedding*()` and `is_supported()`); actions
+  `wp_ai_client_before_generate_embedding` / `wp_ai_client_after_generate_embedding`
+  (`AfterGenerateEmbeddingEvent::getResult()` → `EmbeddingResult`, same token/provider/model
+  getters as `GenerativeAiResult`; `getInputs()` → `MessagePart[]`). Tracked and limited like
+  prompts (ADR-12).
+- **7.2 builder refactor:** `WP_AI_Client_Prompt_Builder` and `WP_AI_Client_Embedding_Builder`
+  extend the abstract `WP_AI_Client_Builder`, which owns `__call()`. Error codes are
+  `{prompt|embedding}_prevented` etc. `wp_ai_client_default_request_timeout` gained a 2nd arg
+  (builder class name).
+- **7.1 connectors:** `authentication.method` can be `application_password`; the credential
+  is a `{username, password}` array option or a `user:pass` env var/constant, resolved by
+  `wp_connectors_get_application_password_credentials( $auth )` and sent as HTTP Basic auth.
+  `Connector_Key_Index` indexes the base64 form (ADR-14).
 
 ### Capture mechanism (verified on a live WP 7.0 install — this is the real path)
 
@@ -114,10 +139,10 @@ uninstall.php                     drops tables/options only if opted in
 src/
   class-plugin.php                wiring (hooks capture/rest/admin)
   Capture/
-    class-gatekeeper.php          hooks wp_ai_client_prevent_prompt (OBSERVE ONLY); pending-intent registry; enrich_latest_intent() upgrades an intent to exact
-    class-result-capturer.php     primary: wp_ai_client_after_generate_result event (real DTO tokens); fallbacks: wpai hook / transporter / estimate
+    class-gatekeeper.php          hooks wp_ai_client_prevent_prompt + _prevent_embedding (7.2); skips is_supported*() checks; pending-intent registry (typed prompt/embedding); enrich_latest_intent() upgrades an intent to exact
+    class-result-capturer.php     primary: wp_ai_client_after_generate_result event (real DTO tokens); embeddings: _after_generate_embedding (7.2); fallbacks: wpai hook / transporter / estimate
     class-chaining-transporter.php fallback decorator that chains, never replaces
-    class-connector-key-index.php builds {credential -> connector_id} from core wp_get_connectors(); scans a request's URL+headers for a configured key
+    class-connector-key-index.php builds {credential -> connector_id} from core wp_get_connectors() (api_key + 7.1 application_password, incl. its Basic-auth form); scans a request's URL+headers for a configured key
     class-http-guard.php          hooks pre_http_request; exact connector attribution + optional enforcement (2nd enforce point); OBSERVE ONLY until a hard limit; fails open
   Attribution/
     class-caller-resolver.php     exact (HTTP guard) -> self-ID -> backtrace -> unknown; user/role

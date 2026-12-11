@@ -122,6 +122,52 @@ class AIUT_Fake_Event {
 }
 
 /**
+ * Fake text MessagePart exposing getText().
+ */
+class AIUT_Fake_Message_Part {
+
+	/** @var string */ private $text;
+
+	/**
+	 * @param string $text The text.
+	 */
+	public function __construct( $text ) {
+		$this->text = $text;
+	}
+
+	public function getText() {
+		return $this->text;
+	}
+}
+
+/**
+ * Fake AfterGenerateEmbeddingEvent exposing getResult() and getInputs().
+ * The result is an EmbeddingResult-shaped DTO (same getters as AIUT_Fake_Result).
+ */
+class AIUT_Fake_Embedding_Event {
+
+	/** @var AIUT_Fake_Result */ private $result;
+	/** @var AIUT_Fake_Message_Part[] */ private $inputs;
+
+	/**
+	 * @param AIUT_Fake_Result         $result The result DTO.
+	 * @param AIUT_Fake_Message_Part[] $inputs The embedded inputs.
+	 */
+	public function __construct( AIUT_Fake_Result $result, array $inputs = [] ) {
+		$this->result = $result;
+		$this->inputs = $inputs;
+	}
+
+	public function getResult() {
+		return $this->result;
+	}
+
+	public function getInputs() {
+		return $this->inputs;
+	}
+}
+
+/**
  * @group capture
  */
 class Capture_Integration_Test extends AIUT_TestCase {
@@ -230,5 +276,82 @@ class Capture_Integration_Test extends AIUT_TestCase {
 		$counter = Counter_Store::read_one( 'global', '__all__', 'month', $month );
 
 		$this->assertNull( $counter, 'No pending intent => no recorded usage.' );
+	}
+
+	/**
+	 * An embedding result is recorded against the embedding intent with the
+	 * reported input tokens, provider/model, and the embedding model's price.
+	 */
+	public function test_embedding_event_records_usage() {
+		$gk = new Gatekeeper( new AIUT_Stub_Resolver( 'acme-search' ), null, null );
+		$gk->observe_embedding( false, new stdClass() );
+
+		$capturer = new Result_Capturer( $gk );
+		$capturer->capture_from_embedding_event(
+			new AIUT_Fake_Embedding_Event(
+				new AIUT_Fake_Result( new AIUT_Fake_Token_Usage( 5000, 0, 0 ), 'openai', 'text-embedding-3-small' )
+			)
+		);
+
+		$month   = Window::current_period_key( Window::KIND_MONTH );
+		$counter = Counter_Store::read_one( 'plugin', 'acme-search', 'month', $month );
+
+		$this->assertNotNull( $counter );
+		$this->assertSame( 1, (int) $counter['requests'] );
+		$this->assertSame( 5000, (int) $counter['input_tokens'] );
+		$this->assertSame( 0, (int) $counter['output_tokens'] );
+		// 5000 tokens * $0.02 / 1M = $0.0001 = 100 micros.
+		$this->assertSame( 100, (int) $counter['est_cost_micros'] );
+		$this->assertNotNull( Counter_Store::read_one( 'model', 'openai/text-embedding-3-small', 'month', $month ) );
+	}
+
+	/**
+	 * A provider that reports no tokens still counts as a request; the input is
+	 * estimated from the text inputs (chars/4) and flagged estimated.
+	 */
+	public function test_embedding_without_token_usage_is_estimated() {
+		global $wpdb;
+
+		$gk = new Gatekeeper( new AIUT_Stub_Resolver( 'acme-search' ), null, null );
+		$gk->observe_embedding( false, new stdClass() );
+
+		$capturer = new Result_Capturer( $gk );
+		$capturer->capture_from_embedding_event(
+			new AIUT_Fake_Embedding_Event(
+				new AIUT_Fake_Result( new AIUT_Fake_Token_Usage( 0, 0, 0 ), 'openai', 'text-embedding-3-small' ),
+				[ new AIUT_Fake_Message_Part( str_repeat( 'a', 40 ) ), new AIUT_Fake_Message_Part( str_repeat( 'b', 40 ) ) ]
+			)
+		);
+
+		$month   = Window::current_period_key( Window::KIND_MONTH );
+		$counter = Counter_Store::read_one( 'plugin', 'acme-search', 'month', $month );
+
+		$this->assertNotNull( $counter );
+		$this->assertSame( 1, (int) $counter['requests'] );
+		$this->assertSame( 20, (int) $counter['input_tokens'] );
+
+		$table     = \WP_AIUT\Data\Schema::events_table();
+		$estimated = $wpdb->get_var( "SELECT estimated FROM {$table} ORDER BY id DESC LIMIT 1" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$this->assertSame( '1', (string) $estimated );
+	}
+
+	/**
+	 * Prompt and embedding results only finalise intents of their own kind, so
+	 * interleaved calls keep their attribution.
+	 */
+	public function test_prompt_result_does_not_consume_embedding_intent() {
+		$gk = new Gatekeeper( new AIUT_Stub_Resolver( 'acme-search' ), null, null );
+		$gk->observe_embedding( false, new stdClass() );
+
+		$capturer = new Result_Capturer( $gk );
+		$capturer->capture_from_core_event(
+			new AIUT_Fake_Event(
+				new AIUT_Fake_Result( new AIUT_Fake_Token_Usage( 800, 400, 0 ), 'anthropic', 'claude-opus-4-8' )
+			)
+		);
+
+		$month = Window::current_period_key( Window::KIND_MONTH );
+		$this->assertNull( Counter_Store::read_one( 'global', '__all__', 'month', $month ), 'A prompt result must not finalise an embedding intent.' );
+		$this->assertNotNull( $gk->match_pending( null, Gatekeeper::OPERATION_EMBEDDING ) );
 	}
 }

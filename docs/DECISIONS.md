@@ -493,3 +493,108 @@ call at all depends on *how it was invoked*:
   That's only true of the raw-bridge path. The AI-Client path produces a full core-event DTO
   and should flow through ADR-2 like any other provider — check that first before writing new
   capture code.
+
+---
+
+## ADR-12 — Embeddings (WP 7.2) are tracked and limited like prompts, on the same meters
+
+**Decision.** WP 7.2 adds `wp_ai_client_embedding()` with its own prevent filter
+(`wp_ai_client_prevent_embedding`) and result event (`wp_ai_client_after_generate_embedding`).
+The Gatekeeper hooks the filter with `observe_embedding()` and the Result_Capturer hooks the
+event with `capture_from_embedding_event()`. An embedding call:
+
+- records a pending intent tagged `operation = embedding` (prompts get `operation = prompt`),
+  with the same attribution and user resolution as a prompt;
+- is enforced by the **same Enforcer with the same scopes** (plugin, user, role, global), so
+  a hard limit blocks embeddings and prompts alike (`WP_Error( 'embedding_prevented' )`);
+- is recorded as one **request**, with `EmbeddingResult::getTokenUsage()->getPromptTokens()`
+  as **input tokens** (output/thinking are whatever the DTO reports, in practice 0), and
+  priced from the pricing table like any model. Default rows for common embedding models
+  (`openai/text-embedding-3-small`, `-3-large`, `google/gemini-embedding`) are input-only
+  estimates; without them an embedding call would fall to the generic chat default and be
+  overstated ~20-150x.
+
+**Context.** `EmbeddingResult` (bundled php-ai-client) has the same `getTokenUsage()` /
+`getProviderMetadata()` / `getModelMetadata()` getters as `GenerativeAiResult`
+(`TokenUsage` with `getPromptTokens()`, `getCompletionTokens()`, `getTotalTokens()`,
+`getThoughtTokens()`), so ADR-2's DTO path applies unchanged. Some providers report no usage
+for embeddings.
+
+**Why.**
+- **One meter, no new limit type.** A limit is a budget for a plugin/user; an embedding call
+  spends that budget the same way (a request, input tokens, money). A separate embedding
+  meter would need a schema/UI change for little gain, and a plugin could dodge a prompt cap
+  by switching to embeddings if they were exempt.
+- **Typed intents.** Intent→result matching is by recency (ADR-2). Without the operation tag,
+  an embedding result could finalise a prompt intent (or the reverse) when calls interleave,
+  swapping their attribution and tokens. Fallback paths A/B only finalise prompt intents.
+- **Record even without tokens.** An embedding call with no reported usage still happened
+  and still counts as a request. Its input is estimated (chars/4 of the text inputs,
+  `estimated = 1`), the same rule as the shutdown sweep, so it is visible as an estimate.
+
+**Consequences.**
+- WP 7.0/7.1: both hooks simply never fire; no version check is needed (invariant #4).
+- Rows don't say whether they were a prompt or an embedding (no column for it); the model id
+  (`text-embedding-*`) tells them apart on the dashboard. Adding an `operation` column would
+  need a schema upgrade path, which the plugin doesn't have yet (activation-only install).
+- **Don't regress to:** calling `match_pending()` without an operation from a primary capture
+  path, or dropping zero-token embedding results (the call would be invisible to `requests`
+  limits).
+
+---
+
+## ADR-13 — Support checks (`is_supported*()`) are neither counted nor enforced
+
+**Decision.** `Gatekeeper::observe()` returns `$prevent` untouched, records no intent and
+skips the Enforcer when the prevent filter fires for a builder **support check**. It detects
+that with `is_support_check()`: a `debug_backtrace()` (depth 15, no objects) for the core
+builder's `__call` frame (class name starting `WP_AI_Client_`) whose method argument starts
+with `is_supported`. No such frame (a direct `apply_filters`, a test) → treated as a real call.
+
+**Context (verified in core).** WP 7.0/7.1 `WP_AI_Client_Prompt_Builder::__call()` and 7.2
+`WP_AI_Client_Builder::__call()` apply the prevent filter for the generating methods *and*
+for every support check (`is_supported`, `is_supported_for_text_generation`, …,
+`is_supported_for_embedding_generation`; the embedding builder has `is_supported`). The
+arguments are identical in both cases (`false`, a fresh `clone $this`), so nothing in the
+filter's own arguments tells them apart. A blocked support check returns `false`; a blocked
+generating call returns a 503 `WP_Error`.
+
+**Why.**
+- Before this, every `is_supported*()` call (the AI plugin and others call one before
+  generating) recorded an intent that never got a result. It was either swept at shutdown
+  as a phantom chars/4 "estimated" request, inflating `requests`/`tokens`/`cost` counters, or,
+  being the newest intent, stole the next real result's attribution.
+- **Not enforced** because the Enforcer fires `wp_aiut_blocked` for every block, so blocking
+  checks would report blocks for calls that never happened. The real call is still blocked
+  at its generating method, which callers must handle as a `WP_Error` anyway. This is the
+  fail-open side (ADR-1): a check may say "supported" and the call then gets the error.
+- The stack is the only place the method name exists. The frame shape is stable across
+  7.0-7.2 (the frame's class is the declaring class: `WP_AI_Client_Prompt_Builder` on
+  7.0/7.1, `WP_AI_Client_Builder` on 7.2).
+
+**Consequences.**
+- One extra shallow `debug_backtrace()` per prevent-filter call (ADR-5: cheap).
+- If core ever passes the method name to the filter, or adds a support-check method that
+  doesn't start with `is_supported`, update `is_support_check()`.
+- **Don't regress to:** recording an intent for every prevent-filter call.
+
+---
+
+## ADR-14 — Application-password connectors are matched on the HTTP Basic form
+
+**Decision.** For a connector with `authentication.method = 'application_password'`
+(WP 7.1+), `Connector_Key_Index` resolves the username + password with core's
+`wp_connectors_get_application_password_credentials()` (env var, then constant, then the
+array option; guarded with `function_exists`, falling back to the array option) and indexes
+`base64_encode( "user:pass" )`, the raw `user:pass`, and the password, each also with the
+display spaces removed.
+
+**Why.** Such a credential goes out as `Authorization: Basic base64(user:pass)`; the raw
+password never appears in the request, so the HTTP guard's substring scan
+(`class-http-guard.php`) could never match it. Before this the index skipped the array
+option (not a string) and indexed an env/constant value as the literal `user:pass`, which
+also never matched. Application passwords are displayed with spaces that clients may strip.
+
+**Consequences.** Exact attribution and HTTP-layer enforcement now cover
+application-password connectors. Credentials are still only held in memory for the scan,
+never stored or logged.

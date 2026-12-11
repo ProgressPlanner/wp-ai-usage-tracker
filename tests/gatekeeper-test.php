@@ -148,4 +148,138 @@ class Gatekeeper_Test extends AIUT_TestCase {
 		// Even immediately (well within the window) there is nothing to match.
 		$this->assertNull( $gk->match_pending( null ) );
 	}
+
+	/**
+	 * Hook a gatekeeper's callbacks onto the core prevent filters, without the
+	 * resolver/result-capturer hooks Gatekeeper::register() also wires.
+	 *
+	 * The plugin's own Gatekeeper (booted by the test bootstrap) is removed
+	 * first: the intent registry is shared, so it would record a second intent
+	 * per call. WP_UnitTestCase restores the hooks after each test.
+	 *
+	 * @param Gatekeeper $gk The gatekeeper.
+	 * @return void
+	 */
+	private function hook_prevent_filters( Gatekeeper $gk ) {
+		remove_all_filters( 'wp_ai_client_prevent_prompt' );
+		remove_all_filters( 'wp_ai_client_prevent_embedding' );
+		add_filter( 'wp_ai_client_prevent_prompt', [ $gk, 'observe_prompt' ], 10, 2 );
+		add_filter( 'wp_ai_client_prevent_embedding', [ $gk, 'observe_embedding' ], 10, 2 );
+	}
+
+	/**
+	 * Core applies the prevent filter for is_supported*() too. A support check
+	 * makes no AI call, so it must not leave an intent behind (it would be
+	 * counted as an estimated request at shutdown, or steal the next result).
+	 */
+	public function test_support_check_records_no_intent() {
+		$gk = $this->make_gatekeeper();
+		$this->hook_prevent_filters( $gk );
+
+		$builder = new WP_AI_Client_AIUT_Fake_Builder();
+		$builder->is_supported_for_text_generation();
+
+		$this->assertSame( [], $gk->pending_intents() );
+		$this->assertNull( $gk->match_pending( null ) );
+	}
+
+	/**
+	 * A generating call through the same proxy still records its intent.
+	 */
+	public function test_generating_call_through_proxy_records_intent() {
+		$gk = $this->make_gatekeeper();
+		$this->hook_prevent_filters( $gk );
+
+		$builder = new WP_AI_Client_AIUT_Fake_Builder();
+		$builder->is_supported_for_text_generation();
+		$builder->generate_text();
+
+		$this->assertCount( 1, $gk->pending_intents() );
+		$this->assertNotNull( $gk->match_pending( null, Gatekeeper::OPERATION_PROMPT ) );
+	}
+
+	/**
+	 * A support check is never blocked, even with a breached hard limit: the
+	 * block lands on the generating call (which returns a WP_Error).
+	 */
+	public function test_support_check_is_not_enforced() {
+		$gk = $this->make_gatekeeper( new AIUT_Stub_Enforcer( true ) );
+		$this->hook_prevent_filters( $gk );
+
+		$builder = new WP_AI_Client_AIUT_Fake_Builder();
+
+		$this->assertFalse( $builder->is_supported() );
+		$this->assertTrue( $builder->generate_text() );
+	}
+
+	/**
+	 * Embedding calls record an intent tagged as an embedding, which only an
+	 * embedding result can match.
+	 */
+	public function test_embedding_intent_is_tagged_and_isolated() {
+		$gk = $this->make_gatekeeper();
+		$this->hook_prevent_filters( $gk );
+
+		$builder = new WP_AI_Client_AIUT_Fake_Builder( 'wp_ai_client_prevent_embedding' );
+		$builder->is_supported();
+		$builder->generate_embedding();
+
+		$this->assertCount( 1, $gk->pending_intents() );
+		$this->assertNull( $gk->match_pending( null, Gatekeeper::OPERATION_PROMPT ) );
+
+		$match = $gk->match_pending( null, Gatekeeper::OPERATION_EMBEDDING );
+		$this->assertNotNull( $match );
+		$this->assertSame( Gatekeeper::OPERATION_EMBEDDING, $match['operation'] );
+		$this->assertSame( 'acme', $match['source_slug'] );
+	}
+
+	/**
+	 * Embeddings go through the same Enforcer as prompts.
+	 */
+	public function test_embedding_is_enforced_by_hard_limit() {
+		$gk = $this->make_gatekeeper( new AIUT_Stub_Enforcer( true ) );
+
+		$this->assertTrue( $gk->observe_embedding( false, new stdClass() ) );
+		$this->assertNull( $gk->match_pending( null ), 'A blocked embedding discards its intent.' );
+	}
+
+	/**
+	 * Against the real core prompt builder (WP 7.0+): a support check leaves no
+	 * intent, a generating call does. No provider is needed: with none
+	 * configured, generate_text() fails after the filter with a WP_Error and no
+	 * network request is made.
+	 */
+	public function test_core_prompt_builder_support_check() {
+		if ( ! function_exists( 'wp_ai_client_prompt' ) ) {
+			$this->markTestSkipped( 'Needs the WP 7.0+ AI Client.' );
+		}
+
+		$gk = $this->make_gatekeeper();
+		$this->hook_prevent_filters( $gk );
+
+		wp_ai_client_prompt( 'hi' )->is_supported_for_text_generation();
+		$this->assertSame( [], $gk->pending_intents() );
+
+		wp_ai_client_prompt( 'hi' )->generate_text();
+		$this->assertCount( 1, $gk->pending_intents() );
+	}
+
+	/**
+	 * Against the real core embedding builder (WP 7.2+).
+	 */
+	public function test_core_embedding_builder_support_check() {
+		if ( ! function_exists( 'wp_ai_client_embedding' ) ) {
+			$this->markTestSkipped( 'Needs the WP 7.2+ embedding API.' );
+		}
+
+		$gk = $this->make_gatekeeper();
+		$this->hook_prevent_filters( $gk );
+
+		wp_ai_client_embedding( 'hi' )->is_supported();
+		$this->assertSame( [], $gk->pending_intents() );
+
+		wp_ai_client_embedding( 'hi' )->generate_embedding();
+		$match = $gk->match_pending( null, Gatekeeper::OPERATION_EMBEDDING );
+		$this->assertNotNull( $match );
+	}
 }

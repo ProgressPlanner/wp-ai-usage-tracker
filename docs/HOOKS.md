@@ -38,6 +38,8 @@ update this file in the same change.
 | --- | --- | --- | --- |
 | [`wp_ai_client_prevent_prompt`](#wp_ai_client_prevent_prompt) | filter | WP 7.0 AI Client (core) | Observe every prompt pre‑request; return `true` to block on a hard limit. |
 | [`wp_ai_client_after_generate_result`](#wp_ai_client_after_generate_result) | action | WP 7.0 AI Client (core) | **Primary capture path** — real tokens + provider/model from the result DTO. |
+| [`wp_ai_client_prevent_embedding`](#wp_ai_client_prevent_embedding) | filter | WP 7.2 AI Client (core) | Same as `wp_ai_client_prevent_prompt`, for `wp_ai_client_embedding()` calls. |
+| [`wp_ai_client_after_generate_embedding`](#wp_ai_client_after_generate_embedding) | action | WP 7.2 AI Client (core) | Capture path for embeddings (`EmbeddingResult` DTO, same getters). |
 | [`wpai_request_log_context`](#wpai_request_log_context) | filter | `wordpress/ai` logging plugin (optional) | Fallback capture path; read‑only, returned unchanged. |
 
 ---
@@ -155,7 +157,8 @@ add_action(
 
 Fires the moment the Enforcer decides a prompt must be blocked because an enabled, breached,
 confidence‑satisfied **hard** limit was found — *immediately before* the Gatekeeper returns
-`true` from `wp_ai_client_prevent_prompt`. Use it to log the block or to surface a friendlier
+`true` from `wp_ai_client_prevent_prompt` (or, on WP 7.2+, `wp_ai_client_prevent_embedding`),
+or the HTTP guard returns its 403. It does not fire for `is_supported*()` support checks. Use it to log the block or to surface a friendlier
 message than core's generic "prevented by a filter" error.
 
 - **Type:** action.
@@ -502,7 +505,8 @@ add_filter( 'wp_aiut_default_transporter', function ( $transporter ) {
 
 ## Core / SDK hooks consumed
 
-These are **not** plugin‑provided — they belong to WordPress 7.0 core (the AI Client) or
+These are **not** plugin‑provided — they belong to WordPress core (the AI Client, 7.0+;
+the embedding hooks 7.2+) or
 the optional `wordpress/ai` logging plugin. They are documented here so the next agent knows
 exactly what the plugin attaches to and why. There is **no hard dependency** on the
 logging plugin; the core result action is the reliable path.
@@ -548,6 +552,31 @@ The builder uses `__call` magic, so `method_exists()` returns false for its flue
 methods — the plugin treats `$builder` as opaque (it only serialises it for a fingerprint
 hash and a rough char count), and never gates on `method_exists` for those methods.
 
+> **Support checks fire it too.** Core applies this filter from the builder's `__call()`
+> proxy for the generating methods **and** for every `is_supported*()` support check
+> (verified in WP 7.0/7.1 `WP_AI_Client_Prompt_Builder::__call()` and 7.2
+> `WP_AI_Client_Builder::__call()`), with identical arguments (a fresh clone each time). A
+> support check makes no AI call, so `Gatekeeper::is_support_check()` looks for the core
+> builder's `__call` frame on the stack and, when the method is `is_supported*`, the
+> callback returns `$prevent` untouched: no intent, no enforcement. See DECISIONS.md ADR-13.
+
+### `wp_ai_client_prevent_embedding`
+
+The pre‑request gate for embeddings, new in **WP 7.2** (`wp_ai_client_embedding()` →
+`WP_AI_Client_Embedding_Builder`). Same contract as `wp_ai_client_prevent_prompt`: a
+`(bool)` filter, priority `10`, `2` args, the second a read‑only clone of the embedding
+builder; `true` makes `generate_embedding*()` return `WP_Error( 'embedding_prevented' )`
+(503). It also fires for the builder's `is_supported()` support check (skipped, as above).
+
+- **Origin:** WP 7.2 AI Client (core). On older versions it never fires, so hooking it is
+  harmless and needs no version check.
+- **Hooked in:** `Gatekeeper::register()` →
+  `add_filter( 'wp_ai_client_prevent_embedding', [ $this, 'observe_embedding' ], 10, 2 )`.
+
+The callback does what `observe_prompt()` does (attribution, pending intent tagged
+`operation = embedding`, the same Enforcer with the same scopes). Embeddings therefore
+count against the same `requests`/`tokens`/`cost` limits as prompts (ADR-12).
+
 ### `wp_ai_client_after_generate_result`
 
 **The primary, reliable capture path.** Core ships a PSR‑14 dispatcher that bridges SDK
@@ -571,14 +600,35 @@ gracefully):
 - `$result->getProviderMetadata()->getId()` → provider slug (e.g. `anthropic`).
 - `$result->getModelMetadata()->getId()` → model slug (e.g. `claude-opus-4-8`).
 
-The captured usage is matched to the most recent un‑finalised pending intent
-(`Gatekeeper::match_pending( null )`) and finalised through `Usage_Recorder::record()` with
+The captured usage is matched to the most recent un‑finalised **prompt** intent
+(`Gatekeeper::match_pending( null, Gatekeeper::OPERATION_PROMPT )`) and finalised through `Usage_Recorder::record()` with
 `estimated = 0`. This path yields **real** tokens + provider/model. The transporter
 decorator (Path B) and the `shutdown` chars/4 estimate (Path C) are fallbacks only.
 
 > Don't regress to probing array shapes for token usage — the data lives behind typed DTO
 > getters. The historical transporter‑guessing design produced `output_tokens = 0`, no
 > provider/model, and `estimated = 1`; the core event fixed all three.
+
+### `wp_ai_client_after_generate_embedding`
+
+The capture path for embeddings (**WP 7.2+**). Core's event dispatcher fires it after the
+SDK's `EmbeddingBuilder::generateEmbeddingResult()` with an `AfterGenerateEmbeddingEvent`.
+
+- **Hooked in:** `Result_Capturer::register()` →
+  `add_action( 'wp_ai_client_after_generate_embedding', [ $this, 'capture_from_embedding_event' ], 10, 1 )`
+  (`CORE_EMBEDDING_ACTION` constant).
+- **What we read:** `$event->getResult()` → `EmbeddingResult`
+  (`WordPress\AiClient\Results\DTO\EmbeddingResult`), which has the same
+  `getTokenUsage()` / `getProviderMetadata()` / `getModelMetadata()` getters as
+  `GenerativeAiResult`. Providers report the embedded input as `getPromptTokens()`; there
+  is no output. `$event->getInputs()` (the `MessagePart` inputs) is read only for the
+  fallback below.
+
+The result is matched only to an **embedding** intent
+(`match_pending( null, Gatekeeper::OPERATION_EMBEDDING )`), and prompt results only to
+prompt intents, so interleaved calls keep their attribution. If the provider reports no
+tokens at all, the call is still recorded (it is a request) with input tokens estimated as
+chars/4 of the text inputs and `estimated = 1`.
 
 ### `wpai_request_log_context`
 
@@ -749,6 +799,9 @@ Delete a limit. **Response:** `{ deleted: bool }` from `Limit_Repository::delete
 | --- | --- | --- |
 | `Caller_Resolver::ATTRIBUTE_ACTION` | `wp_aiut_attribute` | `Attribution\Caller_Resolver` |
 | `Result_Capturer::CORE_RESULT_ACTION` | `wp_ai_client_after_generate_result` | `Capture\Result_Capturer` |
+| `Result_Capturer::CORE_EMBEDDING_ACTION` | `wp_ai_client_after_generate_embedding` | `Capture\Result_Capturer` |
+| `Gatekeeper::PREVENT_PROMPT_FILTER` | `wp_ai_client_prevent_prompt` | `Capture\Gatekeeper` |
+| `Gatekeeper::PREVENT_EMBEDDING_FILTER` | `wp_ai_client_prevent_embedding` | `Capture\Gatekeeper` |
 | `Result_Capturer::AI_LOG_FILTER` | `wpai_request_log_context` | `Capture\Result_Capturer` |
 | `Result_Capturer::CHARS_PER_TOKEN` | `4` | `Capture\Result_Capturer` |
 | `Cost_Calculator::PRICING_FILTER` | `wp_aiut_pricing` | `Accounting\Cost_Calculator` |

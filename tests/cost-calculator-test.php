@@ -120,4 +120,15 @@ class Cost_Calculator_Test extends AIUT_TestCase {
 		$this->assertSame( 0.0, $clean['foo/bar']['input'] );
 		$this->assertSame( 5.0, $clean['foo/bar']['output'] );
 	}
+
+	/**
+	 * Embedding models have input-only default prices, so an embedding call is
+	 * not priced at the generic chat-model default.
+	 */
+	public function test_embedding_model_has_own_price() {
+		// 1M input tokens at $0.13/M = 130000 micros.
+		$this->assertSame( 130000, Cost_Calculator::cost_micros( 'openai', 'text-embedding-3-large', 1000000, 0, 0 ) );
+		// Versioned Gemini embedding ids prefix-match the family row ($0.15/M).
+		$this->assertSame( 150000, Cost_Calculator::cost_micros( 'google', 'gemini-embedding-001', 1000000, 0, 0 ) );
+	}
 }
